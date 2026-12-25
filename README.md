@@ -1,0 +1,97 @@
+# opencode-kit-litellm
+
+An [OpenCode](https://opencode.ai) v2 provider plugin that connects OpenCode to the
+KIT SCC LiteLLM gateway (`https://litellm.scc.kit.edu/v1`), so you can chat with
+KIT's KI-Toolbox models through a native OpenAI-compatible provider and use the
+gateway's extra endpoints (rerank, TTS, transcription, image generation,
+embeddings, token counting) as built-in tools.
+
+## Requirements
+
+- OpenCode v2
+- Node.js 22 or newer
+
+## Install
+
+Install from npm:
+
+```sh
+opencode plugin add opencode-kit-litellm
+```
+
+Or add it to `opencode.json` / `opencode.jsonc`:
+
+```jsonc
+{
+  "plugins": ["opencode-kit-litellm"]
+}
+```
+
+## Authenticate
+
+Provide a KIT SCC API key in either of two ways (the stored key wins over the
+environment variable):
+
+1. Run `/connect` in OpenCode, choose **KIT LiteLLM**, and enter your key under
+   **KIT SCC API key**.
+2. Set the environment variable `KIT_LITELLM_API_KEY`.
+
+Keys are trimmed before use, so surrounding whitespace from a paste is harmless.
+
+## Use
+
+Pick a model from the model picker under the **KIT LiteLLM** provider. A bundled
+fallback catalog is available immediately at startup:
+
+| Tier | Local | GPT | Claude |
+|---|---|---|---|
+| simple | `alias.simple-local` (Mistral Small 4) | `alias.simple-gpt` (GPT-6 Luna) | `alias.simple-claude` (Claude Haiku 5.5) |
+| medium | `alias.medium-local` (DeepSeek V4 Flash) | `alias.medium-gpt` (GPT-5.6 Terra) | `alias.medium-claude` (Claude Sonnet 5.5) |
+| complex | `alias.complex-local` (GLM-5.3 Flash) | `alias.complex-gpt` (GPT-6.1 Sol) | `alias.complex-claude` (Claude Opus 5.5) |
+
+The plugin also discovers models live from `GET /v1/models` at startup, whenever
+the credential changes, and every 10 minutes. Live models take precedence over
+the fallback aliases, retired aliases disappear, and non-chat models are filtered
+out of the picker (they remain available through their tools).
+
+## Tools
+
+Each tool accepts an optional `model` input to override its default.
+
+| Tool | Endpoint | Default model | Notes |
+|---|---|---|---|
+| `rerank` | `POST /v1/rerank` | `kit.qwen3-reranker-8b` | Query + documents → documents re-ordered best-first with scores. |
+| `tts` | `POST /v1/audio/speech` | `kit.voxtral-4b-tts-2603` | Text → audio file (`tts-<timestamp>.mp3` by default) written to the session directory; returns the absolute path. |
+| `transcribe` | `POST /v1/audio/transcriptions` | `kit.whisper-large-v3` | Local audio file or data URL → text. Local files need read permission (checked via `ctx.permission.assert`) and are limited to 25 MiB. |
+| `image_create` | `POST /v1/images/generations` | `kit.flux-3-image-klein` | Prompt → saved image file(s) (`image-<timestamp>.png`) in the session directory; `n` between 1 and 4. |
+| `similarity` | `POST /v1/embeddings` | `kit.qwen3-embedding-8b` | Query + documents → cosine similarity, ranked most-similar-first with scores. |
+| `count_tokens` | `POST /utils/token_counter` | current session model | Text → token count and the model's context window, reporting whether the text fits. |
+
+Tool failures return a readable error message instead of throwing.
+
+## Limitations
+
+- Context windows are unverified defaults of **131,072 context / 16,384 output**
+  tokens until live discovery supplies `max_tokens` for a model.
+- The default context ceilings are conservative, so long prompts may be truncated
+  earlier than necessary.
+- Endpoint availability follows the LiteLLM routes enabled by KIT; if a route
+  (for example `/v1/rerank`, `/v1/audio/*`, or `/v1/images/*`) is disabled, the
+  corresponding tool returns a readable error.
+
+## Development
+
+```sh
+npm install
+npm run typecheck
+npm test
+```
+
+For a local smoke test before publishing, build and point `opencode.jsonc` at the
+local output:
+
+```jsonc
+{
+  "plugins": ["./dist"]
+}
+```
