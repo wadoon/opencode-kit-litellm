@@ -1,5 +1,3 @@
-/// <reference types="node" />
-
 export const TOKEN_ENV = "KIT_LITELLM_API_KEY";
 export const ORIGIN = "https://litellm.scc.kit.edu";
 export const BASE_URL = `${ORIGIN}/v1`;
