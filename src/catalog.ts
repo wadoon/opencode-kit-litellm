@@ -43,3 +43,49 @@ export function isChatModel(id: string): boolean {
   if (TOOL_DEFAULT_MODELS.has(id)) return false;
   return !NON_CHAT_RE.test(id.toLowerCase());
 }
+
+export function outputCap(contextWindow: number): number {
+  return Math.min(DEFAULT_OUTPUT, Math.floor(contextWindow / 2));
+}
+
+export type ReasoningFamily = "gpt" | "claude" | "deepseek" | "glm" | "gemini";
+
+const REASONING_FAMILIES: readonly { family: ReasoningFamily; re: RegExp }[] = [
+  { family: "gpt", re: /\bgpt-?(?:5|6|4o|4\.1)|\bo\d/ },
+  { family: "claude", re: /claude/ },
+  { family: "deepseek", re: /deepseek/ },
+  { family: "glm", re: /glm/ },
+  { family: "gemini", re: /gemini/ },
+];
+
+export function reasoningFamily(id: string): ReasoningFamily | null {
+  const lower = id.toLowerCase();
+  if (lower.startsWith("alias.")) return null;
+  for (const { family, re } of REASONING_FAMILIES) {
+    if (re.test(lower)) return family;
+  }
+  return null;
+}
+
+export function variantsFor(model: CatalogModel): { id: string; reasoningEffort: string }[] {
+  const isAlias = model.unverified === true || model.id.toLowerCase().startsWith("alias.");
+  if (!isAlias && reasoningFamily(model.id) === null) return [];
+  return ["low", "medium", "high"].map((level) => ({ id: level, reasoningEffort: level }));
+}
+
+export function catalogSignature(models: readonly CatalogModel[]): string {
+  return models
+    .map((model) => `${model.id}|${model.contextWindow}`)
+    .sort()
+    .join("\n");
+}
+
+export function resolveToken(
+  credential: { key?: string } | undefined,
+  env: string | undefined,
+): string | undefined {
+  const credentialKey = credential?.key?.trim();
+  if (credentialKey) return credentialKey;
+  const envKey = env?.trim();
+  return envKey ? envKey : undefined;
+}
