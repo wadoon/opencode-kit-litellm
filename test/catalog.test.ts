@@ -1050,7 +1050,14 @@ test("image download errors strip presigned query parameters from the URL", asyn
 test("withTimeout names the operation and limit on timeout and preserves caller aborts", async () => {
   const timed = withTimeout(undefined, 10, "Rerank");
   assert.equal(timed.aborted, false);
-  await new Promise<void>((resolve) => timed.addEventListener("abort", () => resolve(), { once: true }));
+  // withTimeout unrefs its timer (so it never holds OpenCode open); keep the test's
+  // event loop alive while awaiting the abort, or node:test cancels the pending test.
+  const keepAlive = setInterval(() => {}, 50);
+  try {
+    await new Promise<void>((resolve) => timed.addEventListener("abort", () => resolve(), { once: true }));
+  } finally {
+    clearInterval(keepAlive);
+  }
   assert.equal(timed.aborted, true);
   assert.ok(timed.reason instanceof Error);
   assert.equal(timed.reason.name, "TimeoutError");

@@ -36,6 +36,8 @@ environment variable):
    **KIT SCC API key**.
 2. Set the environment variable `KIT_LITELLM_API_KEY`.
 
+Keys are issued through KIT's LiteLLM portal at <https://my.litellm.scc.kit.edu>.
+
 Keys are trimmed before use, so surrounding whitespace from a paste is harmless.
 
 ## Use
@@ -114,3 +116,30 @@ packaged plugin entry point is `dist/index.js`:
   "plugins": ["./dist"]
 }
 ```
+
+A plugin path entry must be a directory, not a `.ts` file; relative paths resolve
+against the config file's directory.
+
+### Test locally
+
+1. Build the plugin: `npm run build` (produces `dist/index.js`).
+2. Provide a key: `export KIT_LITELLM_API_KEY="..."`, or start OpenCode and use
+   `/connect` -> **KIT LiteLLM** -> **KIT SCC API key**.
+3. Start OpenCode from this repository so it picks up the committed
+   `opencode.jsonc` (`"plugins": ["./dist"]`):
+
+   ```sh
+   opencode --standalone --print-logs
+   ```
+
+   Add `--log-level debug` for plugin diagnostics. Without a key (or offline),
+   the nine fallback aliases still appear in the model picker; with a key, live
+   `/v1/models` discovery replaces them.
+4. Pick **KIT LiteLLM** in the model picker (e.g. `alias.medium-local`), send a
+   message, and try a reasoning variant (`low`/`medium`/`high`).
+5. Exercise the tools (`rerank`, `tts`, `transcribe`, `image_create`,
+   `similarity`, `count_tokens`) from a session; `tts` and `image_create` write
+   their files into the session directory.
+
+The unit test suite (`npm test`) needs no network and no key: all gateway calls
+are mocked.
