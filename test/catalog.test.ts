@@ -8,6 +8,7 @@ import {
   outputCap,
   reasoningFamily,
   variantsFor,
+  mapReasoningEffort,
   catalogSignature,
   resolveToken,
   fetchLiveModels,
@@ -23,6 +24,13 @@ import {
   DEFAULT_IMAGE_MODEL,
   type CatalogModel,
 } from "../dist/catalog.js";
+
+function assertAbortsWith(seen: AbortSignal | undefined, controller: AbortController): void {
+  assert.ok(seen instanceof AbortSignal, "expected the request to carry an AbortSignal");
+  assert.equal(seen.aborted, false);
+  controller.abort();
+  assert.equal(seen.aborted, true);
+}
 
 test("fallback catalog has the nine documented aliases", () => {
   const ids = FALLBACK_MODELS.map((m) => m.id).sort();
@@ -57,7 +65,8 @@ test("reasoningFamily classifies live model ids case-insensitively", () => {
   assert.equal(reasoningFamily("azure.gpt-6.1-sol"), "gpt");
   assert.equal(reasoningFamily("azure.gpt-5.4"), "gpt");
   assert.equal(reasoningFamily("azure.o3-mini"), "gpt");
-  assert.equal(reasoningFamily("openai/GPT-4o"), "gpt");
+  assert.equal(reasoningFamily("openai/GPT-4o"), null);
+  assert.equal(reasoningFamily("openai/GPT-4.1"), null);
   assert.equal(reasoningFamily("google.claude-sonnet-5.5"), "claude");
   assert.equal(reasoningFamily("kit.deepseek-v4-flash"), "deepseek");
   assert.equal(reasoningFamily("kit.glm-5.3-flash"), "glm");
@@ -86,6 +95,28 @@ test("variantsFor gives low/medium/high to aliases and reasoning-capable live mo
   assert.deepEqual(variantsFor(plain), []);
 });
 
+test("mapReasoningEffort maps exact variants, clamps unknown levels, and skips unmodeled models", () => {
+  const gpt: CatalogModel = { id: "azure.gpt-6.1-sol", label: "GPT-6.1 Sol", contextWindow: 131072 };
+  assert.equal(mapReasoningEffort("low", gpt), "low");
+  assert.equal(mapReasoningEffort("medium", gpt), "medium");
+  assert.equal(mapReasoningEffort("high", gpt), "high");
+  assert.equal(mapReasoningEffort("HIGH", gpt), "high");
+  // Above the published ceiling clamps down to high; below the floor clamps up to low.
+  assert.equal(mapReasoningEffort("xhigh", gpt), "high");
+  assert.equal(mapReasoningEffort("max", gpt), "high");
+  assert.equal(mapReasoningEffort("minimal", gpt), "low");
+  assert.equal(mapReasoningEffort("none", gpt), "low");
+  // Unknown effort words clamp from the middle level.
+  assert.equal(mapReasoningEffort("turbo", gpt), "medium");
+
+  const alias = FALLBACK_MODELS.find((m) => m.id === "alias.medium-gpt")!;
+  assert.equal(mapReasoningEffort("xhigh", alias), "high");
+
+  assert.equal(mapReasoningEffort("high", undefined), undefined);
+  const plain: CatalogModel = { id: "kit.mistral-small-4-119b-a8b", label: "Mistral Small 4", contextWindow: 131072 };
+  assert.equal(mapReasoningEffort("high", plain), undefined);
+});
+
 test("catalogSignature is order-insensitive and sensitive to context window", () => {
   const a: CatalogModel = { id: "azure.gpt-6.1-sol", label: "GPT", contextWindow: 131072 };
   const b: CatalogModel = { id: "kit.deepseek-v4-flash", label: "DeepSeek", contextWindow: 65536 };
@@ -107,13 +138,14 @@ test("resolveToken trims and prefers credential key over env", () => {
   assert.equal(resolveToken({ key: " \t\n " }, ""), undefined);
 });
 
-test("fetchLiveModels throws an error containing the HTTP status on 401", async () => {
+test("fetchLiveModels throws an error containing the HTTP status and body snippet on 401", async () => {
   const original = globalThis.fetch;
   try {
     globalThis.fetch = (async () => new Response("unauthorized", { status: 401 })) as typeof fetch;
     await assert.rejects(() => fetchLiveModels("bad-token"), (err: unknown) => {
       assert.ok(err instanceof Error);
       assert.match(err.message, /401/);
+      assert.match(err.message, /unauthorized/);
       return true;
     });
   } finally {
@@ -162,7 +194,7 @@ test("fetchLiveModels requests /v1/models with bearer auth and filters, maps, de
     const models = await fetchLiveModels("secret-token", controller.signal);
     assert.equal(seenUrl, `${ORIGIN}/v1/models`);
     assert.equal(seenAuth, "Bearer secret-token");
-    assert.equal(seenSignal, controller.signal);
+    assertAbortsWith(seenSignal, controller);
     assert.deepEqual(models, [
       { id: "azure.gpt-6.1-sol", label: "azure.gpt-6.1-sol", contextWindow: 262144 },
       { id: "kit.mistral-small-4-119b-a8b", label: "kit.mistral-small-4-119b-a8b", contextWindow: DEFAULT_CONTEXT },
@@ -181,6 +213,25 @@ test("fetchLiveModels returns an empty array when data has no chat models", asyn
   try {
     globalThis.fetch = (async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as typeof fetch;
     assert.deepEqual(await fetchLiveModels("tok"), []);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("fetchLiveModels skips empty or whitespace ids and trims non-empty ids", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      data: [
+        { id: "" },
+        { id: "   " },
+        { id: "  azure.gpt-5.4  ", max_tokens: 64000 },
+        { id: "\t\n" },
+      ],
+    }), { status: 200 })) as typeof fetch;
+    assert.deepEqual(await fetchLiveModels("tok"), [
+      { id: "azure.gpt-5.4", label: "azure.gpt-5.4", contextWindow: 64000 },
+    ]);
   } finally {
     globalThis.fetch = original;
   }
@@ -215,7 +266,7 @@ test("rerank sends the expected request and sorts reversed results with original
     assert.equal(seenUrl, `${ORIGIN}/v1/rerank`);
     assert.equal(seenMethod, "POST");
     assert.equal(seenAuth, "Bearer secret-token");
-    assert.equal(seenSignal, controller.signal);
+    assertAbortsWith(seenSignal, controller);
     assert.deepEqual(seenBody, {
       model: "kit.qwen3-reranker-8b",
       query: "what is kit?",
@@ -252,7 +303,7 @@ test("rerank accepts the score field and prefers relevance_score when both exist
   }
 });
 
-test("rerank keeps stable order for tied scores and throws on malformed results", async () => {
+test("rerank breaks ties by original document index ascending and rejects out-of-range indices", async () => {
   const original = globalThis.fetch;
   try {
     globalThis.fetch = (async () => new Response(JSON.stringify({
@@ -263,25 +314,37 @@ test("rerank keeps stable order for tied scores and throws on malformed results"
       ],
     }), { status: 200 })) as typeof fetch;
     assert.deepEqual(await rerank("q", ["a", "b", "c"], "tok", "m"), [
-      { index: 2, score: 0.5 },
       { index: 0, score: 0.5 },
       { index: 1, score: 0.5 },
+      { index: 2, score: 0.5 },
     ]);
 
     globalThis.fetch = (async () => new Response(JSON.stringify({ results: "nope" }), { status: 200 })) as typeof fetch;
     await assert.rejects(() => rerank("q", ["a"], "tok", "m"));
+
+    for (const badIndex of [-1, 3, 1.5, "0"]) {
+      globalThis.fetch = (async () => new Response(JSON.stringify({
+        results: [{ index: badIndex, relevance_score: 0.5 }],
+      }), { status: 200 })) as typeof fetch;
+      await assert.rejects(
+        () => rerank("q", ["a", "b", "c"], "tok", "m"),
+        /index/i,
+        String(badIndex),
+      );
+    }
   } finally {
     globalThis.fetch = original;
   }
 });
 
-test("rerank non-2xx throws an error containing the status", async () => {
+test("rerank non-2xx throws an error containing the status and body snippet", async () => {
   const original = globalThis.fetch;
   try {
     globalThis.fetch = (async () => new Response("bad gateway", { status: 502 })) as typeof fetch;
     await assert.rejects(() => rerank("q", ["a"], "tok", "m"), (err: unknown) => {
       assert.ok(err instanceof Error);
       assert.match(err.message, /502/);
+      assert.match(err.message, /bad gateway/);
       return true;
     });
   } finally {
@@ -328,7 +391,7 @@ test("similarity ranks documents by cosine with out-of-order embedding entries",
       "kit.qwen3-embedding-8b", controller.signal);
     assert.equal(seenUrl, `${ORIGIN}/v1/embeddings`);
     assert.equal(seenAuth, "Bearer secret-token");
-    assert.equal(seenSignal, controller.signal);
+    assertAbortsWith(seenSignal, controller);
     assert.deepEqual(seenBody, {
       model: "kit.qwen3-embedding-8b",
       input: ["query", "a", "b", "c"],
@@ -411,7 +474,7 @@ test("countTokens returns total_tokens and sends the documented request", async 
     assert.equal(seenUrl, `${ORIGIN}/utils/token_counter`);
     assert.equal(seenMethod, "POST");
     assert.equal(seenAuth, "Bearer secret-token");
-    assert.equal(seenSignal, controller.signal);
+    assertAbortsWith(seenSignal, controller);
     assert.deepEqual(seenBody, { model: "alias.medium-local", prompt: "hello world" });
   } finally {
     globalThis.fetch = original;
@@ -469,7 +532,7 @@ test("speech sends the documented request and returns audio bytes with ext mp3",
     assert.equal(seenUrl, `${ORIGIN}/v1/audio/speech`);
     assert.equal(seenMethod, "POST");
     assert.equal(seenAuth, "Bearer secret-token");
-    assert.equal(seenSignal, controller.signal);
+    assertAbortsWith(seenSignal, controller);
     assert.deepEqual(seenBody, {
       model: DEFAULT_TTS_MODEL,
       input: "hello world",
@@ -576,7 +639,7 @@ test("transcribe sends multipart form data and returns JSON text", async () => {
       seenContentType = new Headers(init?.headers).get("content-type");
       seenSignal = init?.signal ?? undefined;
       seenBody = init?.body instanceof FormData ? init.body : undefined;
-      return new Response(JSON.stringify({ text: "hello transcription" }), {
+      return new Response(JSON.stringify({ text: "  hello transcription  " }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -594,7 +657,7 @@ test("transcribe sends multipart form data and returns JSON text", async () => {
     assert.equal(seenUrl, `${ORIGIN}/v1/audio/transcriptions`);
     assert.equal(seenMethod, "POST");
     assert.equal(seenAuth, "Bearer secret-token");
-    assert.equal(seenSignal, controller.signal);
+    assertAbortsWith(seenSignal, controller);
     assert.equal(seenContentType, null);
     assert.ok(seenBody);
     assert.equal(seenBody.get("model"), DEFAULT_STT_MODEL);
@@ -615,7 +678,7 @@ test("transcribe omits language when unset, uses custom model, and accepts text/
     let seenBody: FormData | undefined;
     globalThis.fetch = (async (_input, init) => {
       seenBody = init?.body instanceof FormData ? init.body : undefined;
-      return new Response("plain text result", {
+      return new Response("  plain text result  ", {
         status: 200,
         headers: { "content-type": "text/plain; charset=utf-8" },
       });
@@ -640,7 +703,7 @@ test("transcribe throws on non-2xx and missing text", async () => {
       return true;
     });
 
-    for (const body of ["{}", JSON.stringify({ text: "" }), "not json"]) {
+    for (const body of ["{}", JSON.stringify({ text: "" }), JSON.stringify({ text: "   " }), "not json"]) {
       globalThis.fetch = (async () =>
         new Response(body, {
           status: 200,
@@ -669,7 +732,7 @@ test("generateImages decodes b64_json responses to bytes", async () => {
   let seenSignal: AbortSignal | undefined;
   let seenBody: unknown;
   try {
-    const payload = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
+    const payload = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
     const b64 = Buffer.from(payload).toString("base64");
     globalThis.fetch = (async (input, init) => {
       seenUrl = input instanceof Request ? input.url : String(input);
@@ -687,7 +750,7 @@ test("generateImages decodes b64_json responses to bytes", async () => {
     assert.equal(seenUrl, `${ORIGIN}/v1/images/generations`);
     assert.equal(seenMethod, "POST");
     assert.equal(seenAuth, "Bearer secret-token");
-    assert.equal(seenSignal, controller.signal);
+    assertAbortsWith(seenSignal, controller);
     assert.deepEqual(seenBody, { model: DEFAULT_IMAGE_MODEL, prompt: "a red fox" });
     assert.equal(images.length, 1);
     assert.deepEqual(images[0]!.bytes, payload);
@@ -734,23 +797,27 @@ test("generateImages forwards size and n and downloads URL results with bearer a
     assert.equal(calls[0]!.url, `${ORIGIN}/v1/images/generations`);
     assert.equal(calls[0]!.method, "POST");
     assert.equal(calls[0]!.auth, "Bearer secret-token");
-    assert.equal(calls[0]!.signal, controller.signal);
+    assert.ok(calls[0]!.signal instanceof AbortSignal);
     assert.equal(calls[1]!.url, "https://litellm.scc.kit.edu/files/one.jpg");
     assert.equal(calls[1]!.auth, "Bearer secret-token");
-    assert.equal(calls[1]!.signal, controller.signal);
+    assert.ok(calls[1]!.signal instanceof AbortSignal);
     assert.equal(calls[2]!.url, "https://litellm.scc.kit.edu/files/two.png");
     assert.equal(calls[2]!.auth, "Bearer secret-token");
+    assert.ok(calls[2]!.signal instanceof AbortSignal);
     assert.equal(images.length, 2);
     assert.deepEqual(images[0]!.bytes, imageBytes);
     assert.equal(images[0]!.ext, "jpg");
     assert.deepEqual(images[1]!.bytes, new Uint8Array([1, 2]));
     assert.equal(images[1]!.ext, "png");
+    controller.abort();
+    for (const call of calls) assert.equal(call.signal?.aborted, true);
 
     const bodies: unknown[] = [];
     calls.length = 0;
+    const jpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 1, 2]);
     globalThis.fetch = (async (_input, init) => {
       bodies.push(JSON.parse(String(init?.body)));
-      return new Response(JSON.stringify({ data: [{ b64_json: Buffer.from("x").toString("base64") }] }), {
+      return new Response(JSON.stringify({ data: [{ b64_json: Buffer.from(jpegBytes).toString("base64") }] }), {
         status: 200,
         headers: { "content-type": "application/json" },
       });
@@ -758,6 +825,8 @@ test("generateImages forwards size and n and downloads URL results with bearer a
     const single = await generateImages("p", "tok", { size: "512x512", n: 1 });
     assert.deepEqual(bodies, [{ model: DEFAULT_IMAGE_MODEL, prompt: "p", size: "512x512", n: 1 }]);
     assert.equal(single.length, 1);
+    assert.equal(single[0]!.ext, "jpg");
+    assert.deepEqual(single[0]!.bytes, jpegBytes);
   } finally {
     globalThis.fetch = original;
   }
@@ -831,6 +900,195 @@ test("generateImages throws readable errors for empty data, malformed items, and
       assert.match(err.message, /404/);
       return true;
     });
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ data: [{ b64_json: Buffer.from("not an image").toString("base64") }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    await assert.rejects(() => generateImages("p", "tok", {}), /not a recognized image/i);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("generateImages sniffs b64 image types and maps image content-types to extensions", async () => {
+  const original = globalThis.fetch;
+  try {
+    const samples: [string, string][] = [
+      [Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString("base64"), "jpg"],
+      [Buffer.from([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]).toString("base64"), "webp"],
+      [Buffer.from("GIF89a").toString("base64"), "gif"],
+      [Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64"), "png"],
+    ];
+    for (const [b64, expectedExt] of samples) {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify({ data: [{ b64_json: b64 }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+      const [image] = await generateImages("p", "tok", {});
+      assert.ok(image);
+      assert.equal(image.ext, expectedExt);
+    }
+
+    const contentTypes: [string, string][] = [
+      ["image/png", "png"],
+      ["image/jpeg", "jpg"],
+      ["image/webp", "webp"],
+      ["image/gif", "gif"],
+      ["image/avif", "avif"],
+      ["image/svg+xml", "svg"],
+    ];
+    for (const [contentType, expectedExt] of contentTypes) {
+      let call = 0;
+      globalThis.fetch = (async () => {
+        call++;
+        if (call === 1) {
+          return new Response(JSON.stringify({ data: [{ url: "https://litellm.scc.kit.edu/img" }] }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: { "content-type": contentType },
+        });
+      }) as typeof fetch;
+      const [image] = await generateImages("p", "tok", {});
+      assert.ok(image);
+      assert.equal(image.ext, expectedExt, contentType);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("generateImages downloads URL images in parallel and preserves response order", async () => {
+  const original = globalThis.fetch;
+  const pending: { url: string; resolve: (response: Response) => void }[] = [];
+  const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff]);
+  try {
+    globalThis.fetch = ((input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/v1/images/generations")) {
+        return Promise.resolve(new Response(JSON.stringify({
+          data: [
+            { url: "https://litellm.scc.kit.edu/one.jpg" },
+            { url: "https://litellm.scc.kit.edu/two.png" },
+          ],
+        }), { status: 200, headers: { "content-type": "application/json" } }));
+      }
+      return new Promise<Response>((resolve) => {
+        pending.push({ url, resolve });
+      });
+    }) as typeof fetch;
+    const promise = generateImages("p", "tok", {});
+    // Both downloads must start before either response arrives (no sequential await).
+    for (let i = 0; i < 100 && pending.length < 2; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(pending.map((entry) => entry.url), [
+      "https://litellm.scc.kit.edu/one.jpg",
+      "https://litellm.scc.kit.edu/two.png",
+    ]);
+    pending[1]!.resolve(new Response(pngBytes, { status: 200, headers: { "content-type": "image/png" } }));
+    pending[0]!.resolve(new Response(jpgBytes, { status: 200, headers: { "content-type": "image/jpeg" } }));
+    const images = await promise;
+    assert.deepEqual(images.map((image) => image.ext), ["jpg", "png"]);
+    assert.deepEqual(images[0]!.bytes, jpgBytes);
+    assert.deepEqual(images[1]!.bytes, pngBytes);
+  } finally {
+    for (const entry of pending) {
+      entry.resolve(new Response("cleanup", { status: 500 }));
+    }
+    globalThis.fetch = original;
+  }
+});
+
+test("non-2xx error messages include a capped body snippet with secrets scrubbed", async () => {
+  const original = globalThis.fetch;
+  try {
+    const secretToken = "super-secret-token-value-1234567890";
+    const keyLike = "sk-abcdefghijklmnopqrstuvwxyz123456";
+    const longBody = `bad key Bearer ${secretToken} ${keyLike} ${"detail ".repeat(100)} TAIL_SHOULD_NOT_APPEAR`;
+    globalThis.fetch = (async () => new Response(longBody, { status: 400 })) as typeof fetch;
+    await assert.rejects(() => countTokens("m", "hi", "tok"), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /400/);
+      assert.match(err.message, /bad key/);
+      assert.match(err.message, /\[redacted\]/);
+      assert.doesNotMatch(err.message, /super-secret-token-value/);
+      assert.doesNotMatch(err.message, /sk-abcdefghijklmnopqrstuvwxyz/);
+      assert.doesNotMatch(err.message, /TAIL_SHOULD_NOT_APPEAR/);
+      const detail = err.message.slice(err.message.indexOf(": ") + 2);
+      assert.ok(detail.length <= 200, `snippet length ${detail.length} should be capped at 200`);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("aborted response body reads propagate as abort errors, not malformed JSON", async () => {
+  for (const name of ["AbortError", "TimeoutError"]) {
+    const response = {
+      ok: true,
+      status: 200,
+      json: async () => {
+        const error = new Error("aborted reading body");
+        error.name = name;
+        throw error;
+      },
+    } as unknown as Response;
+    const fetchImpl = (async () => response) as typeof fetch;
+    await assert.rejects(
+      () => countTokens("m", "hi", "tok", undefined, fetchImpl),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err.name, name);
+        assert.doesNotMatch(err.message, /malformed/i);
+        return true;
+      },
+    );
+  }
+});
+
+test("gateway helpers accept an injected fetchImpl without touching global fetch", async () => {
+  const original = globalThis.fetch;
+  let globalCalls = 0;
+  globalThis.fetch = (async () => {
+    globalCalls++;
+    throw new Error("global fetch should not be called");
+  }) as typeof fetch;
+  try {
+    const calls: string[] = [];
+    const jsonFetch = (async (input: string | URL | Request) => {
+      const url = input instanceof Request ? input.url : String(input);
+      calls.push(url);
+      if (url.endsWith("/v1/models")) {
+        return new Response(JSON.stringify({ data: [{ id: "azure.gpt-5.4" }] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ total_tokens: 9 }), { status: 200 });
+    }) as typeof fetch;
+    const models = await fetchLiveModels("tok", undefined, jsonFetch);
+    assert.deepEqual(models, [
+      { id: "azure.gpt-5.4", label: "azure.gpt-5.4", contextWindow: DEFAULT_CONTEXT },
+    ]);
+    assert.equal(await countTokens("m", "hi", "tok", undefined, jsonFetch), 9);
+    const audioFetch = (async () =>
+      new Response(new Uint8Array([1]), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg" },
+      })) as typeof fetch;
+    const result = await speech("hi", "tok", {}, undefined, audioFetch);
+    assert.equal(result.ext, "mp3");
+    assert.equal(globalCalls, 0);
+    assert.deepEqual(calls, [
+      `${ORIGIN}/v1/models`,
+      `${ORIGIN}/utils/token_counter`,
+    ]);
   } finally {
     globalThis.fetch = original;
   }

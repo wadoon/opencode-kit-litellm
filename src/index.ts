@@ -15,8 +15,10 @@ import {
   TOKEN_ENV,
   catalogSignature,
   countTokens,
+  extensionForContentType,
   fetchLiveModels,
   generateImages,
+  mapReasoningEffort,
   outputCap,
   rerank,
   resolveToken,
@@ -30,7 +32,6 @@ import {
 const PACKAGE = "@opencode/ai/providers/openai-compatible";
 const PROVIDER_ID = Provider.ID.make("kit-litellm");
 const INTEGRATION_ID = Integration.ID.make("kit-litellm");
-const FETCH_TIMEOUT_MS = 10_000;
 const REFRESH_TTL_MS = 10 * 60 * 1000;
 const MAX_TRANSCRIBE_BYTES = 25 * 1024 * 1024;
 const NO_TOKEN_MESSAGE =
@@ -40,11 +41,21 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+const VISION_MODEL_RE = /(gpt|claude|gemini)/i;
+
+export function modelInputCapabilities(modelId: string): string[] {
+  return VISION_MODEL_RE.test(modelId) ? ["text", "image"] : ["text"];
+}
+
 function modelInfo(model: CatalogModel): Model.Info {
   const base = Model.Info.default(PROVIDER_ID, Model.ID.make(model.id));
   return {
     ...base,
     name: model.label !== model.id ? `${model.label} (${model.id})` : model.id,
+    capabilities: {
+      ...base.capabilities,
+      input: modelInputCapabilities(model.id),
+    },
     limit: { context: model.contextWindow, output: outputCap(model.contextWindow) },
     variants: variantsFor(model).map((variant) => ({
       id: Model.VariantID.make(variant.id),
@@ -91,13 +102,16 @@ export default Plugin.define({
       );
     }
 
+    // The watch controller also cancels an in-flight discovery on dispose, so a disposed plugin
+    // never reloads the provider after teardown.
+    const watch = new AbortController();
     let lastError = "";
 
     async function discover(): Promise<boolean> {
       const token = await currentToken();
       if (!token) return false;
       try {
-        const models = await fetchLiveModels(token, AbortSignal.timeout(FETCH_TIMEOUT_MS));
+        const models = await fetchLiveModels(token, watch.signal);
         lastError = "";
         // An empty live list is not a usable catalog; keep the last good one.
         if (models.length === 0) return false;
@@ -105,6 +119,7 @@ export default Plugin.define({
         catalog.models = models;
         return true;
       } catch (error) {
+        if (watch.signal.aborted) return false;
         const message = errorMessage(error);
         // One line per distinct failure: an offline TUI would otherwise log the same error every tick.
         if (message !== lastError) {
@@ -276,20 +291,51 @@ export default Plugin.define({
           };
           const token = await currentToken();
           if (!token) return { content: NO_TOKEN_MESSAGE };
+          if (typeof audio !== "string" || audio.trim() === "") {
+            return {
+              content: "Transcription failed: audio must be a non-empty file path or data URL.",
+            };
+          }
           const modelId = model ?? DEFAULT_STT_MODEL;
 
           let bytes: Uint8Array;
           let filename = "audio.bin";
           let source = "data-url";
-          if (/^data:.*;base64,/.test(audio)) {
+          if (audio.startsWith("data:")) {
             const comma = audio.indexOf(",");
-            bytes = new Uint8Array(Buffer.from(audio.slice(comma + 1), "base64"));
-            if (bytes.byteLength > MAX_TRANSCRIBE_BYTES) {
-              return { content: "Transcription failed: audio file is larger than 25 MiB." };
+            if (comma === -1) {
+              return { content: "Transcription failed: invalid data URL (missing comma)." };
             }
+            const header = audio.slice(5, comma);
+            const parts = header.split(";");
+            const mime = (parts[0] ?? "").trim().toLowerCase();
+            if (!parts.some((part) => part.trim().toLowerCase() === "base64")) {
+              return { content: "Transcription failed: data URL must be base64-encoded." };
+            }
+            const encoded = audio.slice(comma + 1);
+            const compact = encoded.replace(/\s+/g, "");
+            const padding = compact.endsWith("==") ? 2 : compact.endsWith("=") ? 1 : 0;
+            const estimatedBytes = Math.max(0, Math.floor((compact.length * 3) / 4) - padding);
+            if (estimatedBytes > MAX_TRANSCRIBE_BYTES) {
+              return {
+                content: "Transcription failed: audio data URL is larger than 25 MiB.",
+              };
+            }
+            bytes = new Uint8Array(Buffer.from(encoded, "base64"));
+            if (bytes.byteLength > MAX_TRANSCRIBE_BYTES) {
+              return {
+                content: "Transcription failed: audio data URL is larger than 25 MiB.",
+              };
+            }
+            filename = `audio.${extensionForContentType(mime, "bin")}`;
           } else {
             const sessionDir = await sessionDirectory(context.sessionID);
-            const path = resolve(sessionDir, audio);
+            let path: string;
+            try {
+              path = resolve(sessionDir, audio);
+            } catch (error) {
+              return { content: `Transcription failed: ${errorMessage(error)}` };
+            }
             await ctx.permission.assert({
               sessionID: context.sessionID,
               agent: context.agent,
@@ -320,9 +366,6 @@ export default Plugin.define({
               { model: modelId, language },
               context.signal,
             );
-            if (!text.trim()) {
-              return { content: "Transcription returned no text.", metadata: {} };
-            }
             return {
               content: text,
               metadata: { model: modelId, source },
@@ -479,16 +522,17 @@ export default Plugin.define({
           if (!modelId) {
             return { content: "No model to count against; pass a model." };
           }
-          const contextWindow =
-            catalog.models.find((entry) => entry.id === modelId)?.contextWindow ??
-            DEFAULT_CONTEXT;
+          const modelEntry = catalog.models.find((entry) => entry.id === modelId);
+          const contextWindow = modelEntry?.contextWindow ?? DEFAULT_CONTEXT;
+          const unverified = !modelEntry;
           const headroom = outputCap(contextWindow);
           try {
             const count = await countTokens(modelId, text, token, context.signal);
             const fits = count + headroom <= contextWindow;
+            const windowNote = unverified ? " (default window, unverified)" : "";
             return {
-              content: `Counted ${count} tokens for "${modelId}" (max context ${contextWindow}, reserving ${headroom}).${fits ? " Fits." : " Does NOT fit."}`,
-              metadata: { model: modelId, count, contextWindow, reserve: headroom, fits },
+              content: `Counted ${count} tokens for "${modelId}" (max context ${contextWindow}${windowNote}, reserving ${headroom}).${fits ? " Fits." : " Does NOT fit."}`,
+              metadata: { model: modelId, count, contextWindow, reserve: headroom, fits, unverified },
             };
           } catch (error) {
             return { content: `Token count failed: ${errorMessage(error)}` };
@@ -502,14 +546,16 @@ export default Plugin.define({
     const sanitize = (event: SessionRequest) => {
       const options = event.options;
       const requested = options.reasoningEffort ?? options.reasoning_effort;
-      delete options.reasoningEffort;
-      delete options.reasoning_effort;
       if (typeof requested !== "string") return;
 
       const model = catalog.models.find((entry) => entry.id === event.model.id);
-      if (!model) return;
-      const variant = variantsFor(model).find((entry) => entry.id === requested);
-      if (variant) options.reasoningEffort = variant.reasoningEffort;
+      const mapped = mapReasoningEffort(requested, model);
+      // Undefined means the model has no published variants (or is unknown): leave the user's
+      // configured option untouched rather than silently dropping it.
+      if (mapped === undefined) return;
+      delete options.reasoningEffort;
+      delete options.reasoning_effort;
+      options.reasoningEffort = mapped;
     };
 
     // A stored key with stray whitespace 401s every chat even when discovery is fine, because
@@ -536,11 +582,11 @@ export default Plugin.define({
 
     // /connect or a credential switch changes the key and the reachable models, and the catalog
     // moves under a long-running TUI anyway: re-discover on either and reload only if it changed.
-    const watch = new AbortController();
     let refreshing = false;
     let pendingRefresh = false;
 
     async function refreshCatalog(): Promise<void> {
+      if (watch.signal.aborted) return;
       if (refreshing) {
         pendingRefresh = true;
         return;
@@ -549,12 +595,17 @@ export default Plugin.define({
       try {
         do {
           pendingRefresh = false;
+          if (watch.signal.aborted) break;
           try {
-            if (await discover()) await ctx.provider.reload();
+            if (await discover()) {
+              if (!watch.signal.aborted) await ctx.provider.reload();
+            }
           } catch (error) {
-            console.warn("kit-litellm: catalog refresh failed", error);
+            if (!watch.signal.aborted) {
+              console.warn("kit-litellm: catalog refresh failed", error);
+            }
           }
-        } while (pendingRefresh);
+        } while (pendingRefresh && !watch.signal.aborted);
       } finally {
         refreshing = false;
       }

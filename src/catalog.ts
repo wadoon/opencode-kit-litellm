@@ -10,6 +10,11 @@ export const DEFAULT_STT_MODEL = "kit.whisper-large-v3";
 export const DEFAULT_IMAGE_MODEL = "kit.flux-3-image-klein";
 export const DEFAULT_EMBED_MODEL = "kit.qwen3-embedding-8b";
 
+const DISCOVERY_TIMEOUT_MS = 10_000;
+const JSON_TIMEOUT_MS = 60_000;
+const MEDIA_TIMEOUT_MS = 300_000;
+const ERROR_SNIPPET_MAX = 200;
+
 export type CatalogModel = {
   id: string;
   label: string;
@@ -51,7 +56,7 @@ export function outputCap(contextWindow: number): number {
 export type ReasoningFamily = "gpt" | "claude" | "deepseek" | "glm" | "gemini";
 
 const REASONING_FAMILIES: readonly { family: ReasoningFamily; re: RegExp }[] = [
-  { family: "gpt", re: /\bgpt-?(?:5|6|4o|4\.1)|\bo\d/ },
+  { family: "gpt", re: /\bgpt-?(?:5|6)|\bo\d/ },
   { family: "claude", re: /claude/ },
   { family: "deepseek", re: /deepseek/ },
   { family: "glm", re: /glm/ },
@@ -73,6 +78,46 @@ export function variantsFor(model: CatalogModel): { id: string; reasoningEffort:
   return ["low", "medium", "high"].map((level) => ({ id: level, reasoningEffort: level }));
 }
 
+const REASONING_EFFORT_LEVELS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function effortLevelIndex(id: string): number {
+  return REASONING_EFFORT_LEVELS.indexOf(id.toLowerCase() as (typeof REASONING_EFFORT_LEVELS)[number]);
+}
+
+// Returns the gateway reasoningEffort for the requested level, or undefined when the model has no
+// published variants (or is not in the active catalog): undefined means leave the request untouched.
+export function mapReasoningEffort(
+  requested: string,
+  model: CatalogModel | undefined,
+): string | undefined {
+  if (!model) return undefined;
+  const variants = variantsFor(model);
+  if (variants.length === 0) return undefined;
+
+  const cleaned = requested.trim().toLowerCase();
+  const exact = variants.find((variant) => variant.id.toLowerCase() === cleaned);
+  if (exact) return exact.reasoningEffort;
+
+  const requestedIndex = effortLevelIndex(cleaned);
+  // Unrecognized effort words clamp from the middle level ("medium").
+  const targetIndex = requestedIndex === -1 ? effortLevelIndex("medium") : requestedIndex;
+
+  let best: { effort: string; distance: number; level: number } | undefined;
+  for (const variant of variants) {
+    const index = effortLevelIndex(variant.id);
+    if (index === -1) continue;
+    const distance = Math.abs(index - targetIndex);
+    if (
+      !best ||
+      distance < best.distance ||
+      (distance === best.distance && index > best.level)
+    ) {
+      best = { effort: variant.reasoningEffort, distance, level: index };
+    }
+  }
+  return best?.effort ?? variants[0]?.reasoningEffort;
+}
+
 export function catalogSignature(models: readonly CatalogModel[]): string {
   return models
     .map((model) => `${model.id}|${model.contextWindow}`)
@@ -90,26 +135,120 @@ export function resolveToken(
   return envKey ? envKey : undefined;
 }
 
+function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (typeof error === "object" && error !== null && "name" in error) {
+    const name = (error as { name?: unknown }).name;
+    if (typeof name === "string" && /abort|timeout/i.test(name)) return true;
+  }
+  return false;
+}
+
+async function parseJsonResponse(
+  response: Response,
+  label: string,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  try {
+    return await response.json();
+  } catch (error) {
+    if (isAbortLike(error, signal)) throw error;
+    throw new Error(`malformed ${label} response: invalid JSON`);
+  }
+}
+
+function scrubSecrets(text: string): string {
+  return text
+    .replace(/\bBearer\s+[^\s"',}]+/gi, "Bearer [redacted]")
+    .replace(/\b(?:sk|pk|rk|key)[-_][A-Za-z0-9_-]{8,}\b/gi, "[redacted]")
+    .replace(/\b[A-Za-z0-9_-]{24,}\b/g, "[redacted]");
+}
+
+async function httpError(label: string, response: Response): Promise<Error> {
+  let detail = "";
+  try {
+    const raw = (await response.text()).trim().replace(/\s+/g, " ");
+    if (raw) {
+      const scrubbed = scrubSecrets(raw).slice(0, ERROR_SNIPPET_MAX);
+      detail = `: ${scrubbed}`;
+    }
+  } catch {
+    // Ignore body read failures; status alone is still useful.
+  }
+  return new Error(`${label} failed with HTTP ${response.status}${detail}`);
+}
+
+type GatewayPostInput = {
+  label: string;
+  path: string;
+  token: string;
+  signal?: AbortSignal;
+  fetchImpl: typeof fetch;
+  timeoutMs?: number;
+  json?: unknown;
+  body?: string | FormData;
+  contentType?: string;
+};
+
+async function gatewayPost(
+  input: GatewayPostInput,
+): Promise<{ response: Response; signal: AbortSignal }> {
+  const signal = withTimeout(input.signal, input.timeoutMs ?? JSON_TIMEOUT_MS);
+  const headers: Record<string, string> = { Authorization: `Bearer ${input.token}` };
+  if (input.contentType) headers["Content-Type"] = input.contentType;
+  const response = await input.fetchImpl(`${ORIGIN}${input.path}`, {
+    method: "POST",
+    headers,
+    body: input.json !== undefined ? JSON.stringify(input.json) : input.body,
+    signal,
+  });
+  if (!response.ok) throw await httpError(input.label, response);
+  return { response, signal };
+}
+
+async function postJson(
+  label: string,
+  path: string,
+  payload: unknown,
+  token: string,
+  signal: AbortSignal | undefined,
+  fetchImpl: typeof fetch,
+  timeoutMs = JSON_TIMEOUT_MS,
+): Promise<unknown> {
+  const { response, signal: timedSignal } = await gatewayPost({
+    label,
+    path,
+    token,
+    signal,
+    fetchImpl,
+    timeoutMs,
+    json: payload,
+    contentType: "application/json",
+  });
+  return parseJsonResponse(response, path, timedSignal);
+}
+
 export async function fetchLiveModels(
   token: string,
   signal?: AbortSignal,
   fetchImpl: typeof fetch = fetch,
 ): Promise<CatalogModel[]> {
+  const timedSignal = withTimeout(signal, DISCOVERY_TIMEOUT_MS);
   const response = await fetchImpl(`${ORIGIN}/v1/models`, {
     method: "GET",
     headers: { Authorization: `Bearer ${token}` },
-    signal,
+    signal: timedSignal,
   });
   if (!response.ok) {
-    throw new Error(`Model discovery failed with HTTP ${response.status}`);
+    throw await httpError("Model discovery", response);
   }
 
-  let body: unknown;
-  try {
-    body = await response.json();
-  } catch {
-    throw new Error("malformed /v1/models response: invalid JSON");
-  }
+  const body = await parseJsonResponse(response, "/v1/models", timedSignal);
   if (
     typeof body !== "object" ||
     body === null ||
@@ -124,8 +263,8 @@ export async function fetchLiveModels(
     if (typeof raw !== "object" || raw === null) continue;
     const entry = raw as { id?: unknown; max_tokens?: unknown };
     if (typeof entry.id !== "string") continue;
-    const id = entry.id;
-    if (!isChatModel(id) || seen.has(id)) continue;
+    const id = entry.id.trim();
+    if (!id || !isChatModel(id) || seen.has(id)) continue;
     seen.add(id);
 
     const maxTokens = entry.max_tokens;
@@ -138,14 +277,6 @@ export async function fetchLiveModels(
   return models;
 }
 
-async function parseJsonResponse(response: Response, label: string): Promise<unknown> {
-  try {
-    return await response.json();
-  } catch {
-    throw new Error(`malformed ${label} response: invalid JSON`);
-  }
-}
-
 export async function rerank(
   query: string,
   documents: string[],
@@ -154,20 +285,14 @@ export async function rerank(
   signal?: AbortSignal,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ index: number; score: number }[]> {
-  const response = await fetchImpl(`${ORIGIN}/v1/rerank`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ model, query, documents }),
+  const body = await postJson(
+    "Rerank",
+    "/v1/rerank",
+    { model, query, documents },
+    token,
     signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Rerank failed with HTTP ${response.status}`);
-  }
-
-  const body = await parseJsonResponse(response, "/v1/rerank");
+    fetchImpl,
+  );
   const results =
     typeof body === "object" && body !== null
       ? (body as { results?: unknown }).results
@@ -191,9 +316,14 @@ export async function rerank(
     if (typeof entry.index !== "number" || score === undefined || !Number.isFinite(score)) {
       throw new Error("malformed /v1/rerank response: result entry missing index or score");
     }
+    if (!Number.isInteger(entry.index) || entry.index < 0 || entry.index >= documents.length) {
+      throw new Error(
+        `malformed /v1/rerank response: result index ${entry.index} out of range for ${documents.length} document${documents.length === 1 ? "" : "s"}`,
+      );
+    }
     ranked.push({ index: entry.index, score });
   }
-  return ranked.sort((a, b) => b.score - a.score);
+  return ranked.sort((a, b) => b.score - a.score || a.index - b.index);
 }
 
 export function cosine(a: number[], b: number[]): number {
@@ -223,20 +353,14 @@ export async function similarity(
   signal?: AbortSignal,
   fetchImpl: typeof fetch = fetch,
 ): Promise<{ ranked: { index: number; score: number }[]; dimensions: number }> {
-  const response = await fetchImpl(`${ORIGIN}/v1/embeddings`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ model, input: [query, ...documents] }),
+  const body = await postJson(
+    "Embeddings request",
+    "/v1/embeddings",
+    { model, input: [query, ...documents] },
+    token,
     signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Embeddings request failed with HTTP ${response.status}`);
-  }
-
-  const body = await parseJsonResponse(response, "/v1/embeddings");
+    fetchImpl,
+  );
   const data =
     typeof body === "object" && body !== null
       ? (body as { data?: unknown }).data
@@ -296,20 +420,14 @@ export async function countTokens(
   signal?: AbortSignal,
   fetchImpl: typeof fetch = fetch,
 ): Promise<number> {
-  const response = await fetchImpl(`${ORIGIN}/utils/token_counter`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ model, prompt: text }),
+  const body = await postJson(
+    "Token counting",
+    "/utils/token_counter",
+    { model, prompt: text },
+    token,
     signal,
-  });
-  if (!response.ok) {
-    throw new Error(`Token counting failed with HTTP ${response.status}`);
-  }
-
-  const body = await parseJsonResponse(response, "/utils/token_counter");
+    fetchImpl,
+  );
   const total =
     typeof body === "object" && body !== null
       ? (body as { total_tokens?: unknown }).total_tokens
@@ -320,35 +438,34 @@ export async function countTokens(
   return total;
 }
 
-async function httpError(label: string, response: Response): Promise<Error> {
-  let detail = "";
-  try {
-    const text = (await response.text()).trim().replace(/\s+/g, " ");
-    if (text) detail = `: ${text.slice(0, 200)}`;
-  } catch {
-    // Ignore body read failures; status alone is still useful.
-  }
-  return new Error(`${label} failed with HTTP ${response.status}${detail}`);
-}
-
 function mediaTypeOf(contentType: string): string {
   return (contentType.split(";")[0] ?? "").trim().toLowerCase();
 }
 
-function extensionForContentType(contentType: string, fallback: string): string {
+export function extensionForContentType(contentType: string, fallback = "bin"): string {
   switch (mediaTypeOf(contentType)) {
     case "audio/mpeg":
     case "audio/mp3":
       return "mp3";
     case "audio/wav":
     case "audio/x-wav":
+    case "audio/wave":
       return "wav";
+    case "audio/ogg":
+      return "ogg";
     case "audio/opus":
       return "opus";
     case "audio/aac":
       return "aac";
     case "audio/flac":
+    case "audio/x-flac":
       return "flac";
+    case "audio/webm":
+      return "webm";
+    case "audio/mp4":
+    case "audio/m4a":
+    case "audio/x-m4a":
+      return "m4a";
     default:
       return fallback;
   }
@@ -382,18 +499,16 @@ export async function speech(
   if (opts.voice !== undefined) payload.voice = opts.voice;
   if (opts.speed !== undefined) payload.speed = opts.speed;
 
-  const response = await fetchImpl(`${ORIGIN}/v1/audio/speech`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
+  const { response } = await gatewayPost({
+    label: "Speech synthesis",
+    path: "/v1/audio/speech",
+    token,
     signal,
+    fetchImpl,
+    timeoutMs: MEDIA_TIMEOUT_MS,
+    json: payload,
+    contentType: "application/json",
   });
-  if (!response.ok) {
-    throw await httpError("Speech synthesis", response);
-  }
 
   const contentType = (response.headers.get("content-type") ?? "").trim();
   if (!/^audio\//i.test(contentType)) {
@@ -428,15 +543,15 @@ export async function transcribe(
   form.append("response_format", "json");
   if (opts.language !== undefined) form.append("language", opts.language);
 
-  const response = await fetchImpl(`${ORIGIN}/v1/audio/transcriptions`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${token}` },
-    body: form,
+  const { response, signal: timedSignal } = await gatewayPost({
+    label: "Transcription",
+    path: "/v1/audio/transcriptions",
+    token,
     signal,
+    fetchImpl,
+    timeoutMs: MEDIA_TIMEOUT_MS,
+    body: form,
   });
-  if (!response.ok) {
-    throw await httpError("Transcription", response);
-  }
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
   if (contentType.startsWith("text/plain")) {
@@ -447,15 +562,19 @@ export async function transcribe(
     return text;
   }
 
-  const body = await parseJsonResponse(response, "/v1/audio/transcriptions");
+  const body = await parseJsonResponse(response, "/v1/audio/transcriptions", timedSignal);
   const text =
     typeof body === "object" && body !== null
       ? (body as { text?: unknown }).text
       : undefined;
-  if (typeof text !== "string" || text.trim() === "") {
+  if (typeof text !== "string") {
     throw new Error("malformed /v1/audio/transcriptions response: missing text");
   }
-  return text;
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error("malformed /v1/audio/transcriptions response: empty text");
+  }
+  return trimmed;
 }
 
 export type GenerateImagesOptions = {
@@ -465,18 +584,45 @@ export type GenerateImagesOptions = {
 };
 
 function imageExtensionForContentType(contentType: string): string | undefined {
-  const mediaType = mediaTypeOf(contentType);
-  if (!mediaType.startsWith("image/")) return undefined;
-  switch (mediaType) {
+  switch (mediaTypeOf(contentType)) {
+    case "image/png":
+      return "png";
     case "image/jpeg":
     case "image/jpg":
       return "jpg";
     case "image/webp":
       return "webp";
-    case "image/png":
+    case "image/gif":
+      return "gif";
+    case "image/avif":
+      return "avif";
+    case "image/svg+xml":
+      return "svg";
     default:
-      return "png";
+      return undefined;
   }
+}
+
+function sniffImageExtension(bytes: Uint8Array): string | undefined {
+  const startsWith = (prefix: readonly number[], offset = 0): boolean =>
+    bytes.length >= offset + prefix.length &&
+    prefix.every((byte, index) => bytes[offset + index] === byte);
+  if (startsWith([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])) return "png";
+  if (startsWith([0xff, 0xd8, 0xff])) return "jpg";
+  if (
+    startsWith([0x47, 0x49, 0x46, 0x38]) &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return "gif";
+  }
+  if (
+    startsWith([0x52, 0x49, 0x46, 0x46]) &&
+    startsWith([0x57, 0x45, 0x42, 0x50], 8)
+  ) {
+    return "webp";
+  }
+  return undefined;
 }
 
 async function downloadImage(
@@ -485,10 +631,11 @@ async function downloadImage(
   signal: AbortSignal | undefined,
   fetchImpl: typeof fetch,
 ): Promise<{ bytes: Uint8Array; ext: string }> {
+  const timedSignal = withTimeout(signal, MEDIA_TIMEOUT_MS);
   const response = await fetchImpl(url, {
     method: "GET",
     headers: { Authorization: `Bearer ${token}` },
-    signal,
+    signal: timedSignal,
   });
   if (!response.ok) {
     throw await httpError(`Image download (${url})`, response);
@@ -517,20 +664,15 @@ export async function generateImages(
   if (opts.size !== undefined) payload.size = opts.size;
   if (opts.n !== undefined) payload.n = opts.n;
 
-  const response = await fetchImpl(`${ORIGIN}/v1/images/generations`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
+  const body = await postJson(
+    "Image generation",
+    "/v1/images/generations",
+    payload,
+    token,
     signal,
-  });
-  if (!response.ok) {
-    throw await httpError("Image generation", response);
-  }
-
-  const body = await parseJsonResponse(response, "/v1/images/generations");
+    fetchImpl,
+    MEDIA_TIMEOUT_MS,
+  );
   const data =
     typeof body === "object" && body !== null
       ? (body as { data?: unknown }).data
@@ -541,21 +683,35 @@ export async function generateImages(
     );
   }
 
-  const images: { bytes: Uint8Array; ext: string }[] = [];
-  for (const raw of data) {
+  const entries = data.map((raw) => {
     if (typeof raw !== "object" || raw === null) {
       throw new Error("malformed /v1/images/generations response: invalid data entry");
     }
     const entry = raw as { b64_json?: unknown; url?: unknown };
     if (typeof entry.b64_json === "string" && entry.b64_json.length > 0) {
-      images.push({ bytes: new Uint8Array(Buffer.from(entry.b64_json, "base64")), ext: "png" });
-    } else if (typeof entry.url === "string" && entry.url.length > 0) {
-      images.push(await downloadImage(entry.url, token, signal, fetchImpl));
-    } else {
-      throw new Error(
-        "malformed /v1/images/generations response: entry has neither b64_json nor url",
-      );
+      return { kind: "b64" as const, value: entry.b64_json };
     }
-  }
-  return images;
+    if (typeof entry.url === "string" && entry.url.length > 0) {
+      return { kind: "url" as const, value: entry.url };
+    }
+    throw new Error(
+      "malformed /v1/images/generations response: entry has neither b64_json nor url",
+    );
+  });
+
+  return Promise.all(
+    entries.map(async (entry) => {
+      if (entry.kind === "url") {
+        return downloadImage(entry.value, token, signal, fetchImpl);
+      }
+      const bytes = new Uint8Array(Buffer.from(entry.value, "base64"));
+      const ext = sniffImageExtension(bytes);
+      if (!ext) {
+        throw new Error(
+          "malformed /v1/images/generations response: b64_json is not a recognized image (png, jpeg, webp, or gif)",
+        );
+      }
+      return { bytes, ext };
+    }),
+  );
 }
