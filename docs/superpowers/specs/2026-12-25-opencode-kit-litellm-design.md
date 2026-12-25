@@ -36,6 +36,8 @@ opencode-ki-toolbox/
 ├── package.json        # name: opencode-kit-litellm, depends on @opencode/plugin
 ├── tsconfig.json
 ├── README.md
+├── assets/
+│   └── logo.png        # project logo, referenced by the README
 ├── src/
 │   ├── index.ts        # plugin: provider registration, discovery, tools, session hooks
 │   └── catalog.ts      # fallback aliases, filtering, defaults, gateway calls for tools

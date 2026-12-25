@@ -1,5 +1,9 @@
 # opencode-kit-litellm
 
+<p align="center">
+  <img src="assets/logo.png" width="180" alt="opencode-kit-litellm logo">
+</p>
+
 An [OpenCode](https://opencode.ai) v2 provider plugin that connects OpenCode to the
 KIT SCC LiteLLM gateway (`https://litellm.scc.kit.edu/v1`), so you can chat with
 KIT's KI-Toolbox models through a native OpenAI-compatible provider and use the
