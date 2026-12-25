@@ -11,6 +11,10 @@ import {
   catalogSignature,
   resolveToken,
   fetchLiveModels,
+  rerank,
+  cosine,
+  similarity,
+  countTokens,
   type CatalogModel,
 } from "../dist/catalog.js";
 
@@ -171,6 +175,264 @@ test("fetchLiveModels returns an empty array when data has no chat models", asyn
   try {
     globalThis.fetch = (async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as typeof fetch;
     assert.deepEqual(await fetchLiveModels("tok"), []);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("rerank sends the expected request and sorts reversed results with original indices", async () => {
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  let seenUrl: string | undefined;
+  let seenMethod: string | undefined;
+  let seenAuth: string | null = null;
+  let seenSignal: AbortSignal | undefined;
+  let seenBody: unknown;
+  try {
+    globalThis.fetch = (async (input, init) => {
+      seenUrl = input instanceof Request ? input.url : String(input);
+      seenMethod = init?.method;
+      seenAuth = new Headers(init?.headers).get("authorization");
+      seenSignal = init?.signal ?? undefined;
+      seenBody = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({
+        results: [
+          { index: 2, relevance_score: 0.2 },
+          { index: 0, relevance_score: 0.9 },
+          { index: 1, relevance_score: 0.5 },
+        ],
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const ranked = await rerank("what is kit?", ["a", "b", "c"], "secret-token",
+      "kit.qwen3-reranker-8b", controller.signal);
+    assert.equal(seenUrl, `${ORIGIN}/v1/rerank`);
+    assert.equal(seenMethod, "POST");
+    assert.equal(seenAuth, "Bearer secret-token");
+    assert.equal(seenSignal, controller.signal);
+    assert.deepEqual(seenBody, {
+      model: "kit.qwen3-reranker-8b",
+      query: "what is kit?",
+      documents: ["a", "b", "c"],
+    });
+    assert.deepEqual(ranked, [
+      { index: 0, score: 0.9 },
+      { index: 1, score: 0.5 },
+      { index: 2, score: 0.2 },
+    ]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("rerank accepts the score field and prefers relevance_score when both exist", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      results: [
+        { index: 1, score: 0.1 },
+        { index: 0, score: 0.8, relevance_score: 0.3 },
+        { index: 2, score: 0.5, relevance_score: 0.7 },
+      ],
+    }), { status: 200 })) as typeof fetch;
+    const ranked = await rerank("q", ["a", "b", "c"], "tok", "rerank-model");
+    assert.deepEqual(ranked, [
+      { index: 2, score: 0.7 },
+      { index: 0, score: 0.3 },
+      { index: 1, score: 0.1 },
+    ]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("rerank keeps stable order for tied scores and throws on malformed results", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      results: [
+        { index: 2, relevance_score: 0.5 },
+        { index: 0, relevance_score: 0.5 },
+        { index: 1, relevance_score: 0.5 },
+      ],
+    }), { status: 200 })) as typeof fetch;
+    assert.deepEqual(await rerank("q", ["a", "b", "c"], "tok", "m"), [
+      { index: 2, score: 0.5 },
+      { index: 0, score: 0.5 },
+      { index: 1, score: 0.5 },
+    ]);
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({ results: "nope" }), { status: 200 })) as typeof fetch;
+    await assert.rejects(() => rerank("q", ["a"], "tok", "m"));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("rerank non-2xx throws an error containing the status", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response("bad gateway", { status: 502 })) as typeof fetch;
+    await assert.rejects(() => rerank("q", ["a"], "tok", "m"), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /502/);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("cosine handles identical, orthogonal, opposite, and zero vectors", () => {
+  assert.equal(cosine([1, 2, 3], [1, 2, 3]), 1);
+  assert.equal(cosine([1, 0], [0, 1]), 0);
+  assert.equal(cosine([1, 0], [-1, 0]), -1);
+  assert.equal(cosine([0, 0, 0], [1, 2, 3]), 0);
+  assert.equal(cosine([1, 2, 3], [0, 0, 0]), 0);
+  assert.equal(cosine([0, 0], [0, 0]), 0);
+  assert.ok(Number.isFinite(cosine([1, 2], [3, 4])));
+  assert.throws(() => cosine([1, 2], [1, 2, 3]));
+});
+
+test("similarity ranks documents by cosine with out-of-order embedding entries", async () => {
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  let seenUrl: string | undefined;
+  let seenAuth: string | null = null;
+  let seenSignal: AbortSignal | undefined;
+  let seenBody: unknown;
+  try {
+    globalThis.fetch = (async (input, init) => {
+      seenUrl = input instanceof Request ? input.url : String(input);
+      seenAuth = new Headers(init?.headers).get("authorization");
+      seenSignal = init?.signal ?? undefined;
+      seenBody = JSON.parse(String(init?.body));
+      // Input order: [query, doc0, doc1, doc2]
+      return new Response(JSON.stringify({
+        data: [
+          { index: 3, embedding: [1, 0, 0] },
+          { index: 1, embedding: [0.6, 0.8, 0] },
+          { index: 0, embedding: [1, 0, 0] },
+          { index: 2, embedding: [0, 0, 0] },
+        ],
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const result = await similarity("query", ["a", "b", "c"], "secret-token",
+      "kit.qwen3-embedding-8b", controller.signal);
+    assert.equal(seenUrl, `${ORIGIN}/v1/embeddings`);
+    assert.equal(seenAuth, "Bearer secret-token");
+    assert.equal(seenSignal, controller.signal);
+    assert.deepEqual(seenBody, {
+      model: "kit.qwen3-embedding-8b",
+      input: ["query", "a", "b", "c"],
+    });
+    assert.equal(result.dimensions, 3);
+    assert.equal(result.ranked.length, 3);
+    assert.deepEqual(result.ranked.map((r) => r.index), [2, 0, 1]);
+    assert.ok(Math.abs(result.ranked[0]!.score - 1) < 1e-9);
+    assert.ok(Math.abs(result.ranked[1]!.score - 0.6) < 1e-9);
+    assert.equal(result.ranked[2]!.score, 0);
+    for (const r of result.ranked) assert.ok(Number.isFinite(r.score));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("similarity defaults to array order when entry index is absent and throws on length mismatch", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      data: [
+        { embedding: [1, 0] },
+        { embedding: [0, 1] },
+        { embedding: [1, 1] },
+      ],
+    }), { status: 200 })) as typeof fetch;
+    const result = await similarity("q", ["a", "b"], "tok", "m");
+    assert.deepEqual(result.ranked.map((r) => r.index), [1, 0]);
+    assert.equal(result.dimensions, 2);
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      data: [{ embedding: [1, 0] }, { embedding: [0, 1] }],
+    }), { status: 200 })) as typeof fetch;
+    await assert.rejects(() => similarity("q", ["a", "b"], "tok", "m"));
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as typeof fetch;
+    await assert.rejects(() => similarity("q", ["a"], "tok", "m"));
+
+    globalThis.fetch = (async () => new Response(JSON.stringify({ data: "nope" }), { status: 200 })) as typeof fetch;
+    await assert.rejects(() => similarity("q", ["a"], "tok", "m"));
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("similarity non-2xx throws an error containing the status", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response("unauthorized", { status: 401 })) as typeof fetch;
+    await assert.rejects(() => similarity("q", ["a"], "tok", "m"), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /401/);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("countTokens returns total_tokens and sends the documented request", async () => {
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  let seenUrl: string | undefined;
+  let seenMethod: string | undefined;
+  let seenAuth: string | null = null;
+  let seenSignal: AbortSignal | undefined;
+  let seenBody: unknown;
+  try {
+    globalThis.fetch = (async (input, init) => {
+      seenUrl = input instanceof Request ? input.url : String(input);
+      seenMethod = init?.method;
+      seenAuth = new Headers(init?.headers).get("authorization");
+      seenSignal = init?.signal ?? undefined;
+      seenBody = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ total_tokens: 42 }), { status: 200 });
+    }) as typeof fetch;
+
+    const count = await countTokens("alias.medium-local", "hello world", "secret-token", controller.signal);
+    assert.equal(count, 42);
+    assert.equal(seenUrl, `${ORIGIN}/utils/token_counter`);
+    assert.equal(seenMethod, "POST");
+    assert.equal(seenAuth, "Bearer secret-token");
+    assert.equal(seenSignal, controller.signal);
+    assert.deepEqual(seenBody, { model: "alias.medium-local", prompt: "hello world" });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("countTokens throws when total_tokens is absent or non-numeric", async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const body of ["{}", JSON.stringify({ total_tokens: "42" }), JSON.stringify({ total_tokens: null }), "not json"]) {
+      globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+      await assert.rejects(() => countTokens("m", "hi", "tok"), Error, body);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("countTokens non-2xx throws an error containing the status", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response("server error", { status: 500 })) as typeof fetch;
+    await assert.rejects(() => countTokens("m", "hi", "tok"), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /500/);
+      return true;
+    });
   } finally {
     globalThis.fetch = original;
   }
