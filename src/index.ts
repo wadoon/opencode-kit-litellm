@@ -117,8 +117,6 @@ export default Plugin.define({
       }
     }
 
-    await discover();
-
     await ctx.provider.transform((providers) => {
       providers.add({
         info: {
@@ -286,6 +284,9 @@ export default Plugin.define({
           if (/^data:.*;base64,/.test(audio)) {
             const comma = audio.indexOf(",");
             bytes = new Uint8Array(Buffer.from(audio.slice(comma + 1), "base64"));
+            if (bytes.byteLength > MAX_TRANSCRIBE_BYTES) {
+              return { content: "Transcription failed: audio file is larger than 25 MiB." };
+            }
           } else {
             const sessionDir = await sessionDirectory(context.sessionID);
             const path = resolve(sessionDir, audio);
@@ -517,7 +518,7 @@ export default Plugin.define({
     const trimAuth = (event: SessionHttpRequest) => {
       const value = event.request.headers.get("authorization");
       if (!value) return;
-      const bearer = /^Bearer (.*)$/.exec(value);
+      const bearer = /^Bearer (.*)$/i.exec(value);
       const raw = bearer?.[1];
       if (raw === undefined) return;
       const token = raw.trim();
@@ -537,18 +538,31 @@ export default Plugin.define({
     // moves under a long-running TUI anyway: re-discover on either and reload only if it changed.
     const watch = new AbortController();
     let refreshing = false;
+    let pendingRefresh = false;
 
     async function refreshCatalog(): Promise<void> {
-      if (refreshing) return;
+      if (refreshing) {
+        pendingRefresh = true;
+        return;
+      }
       refreshing = true;
       try {
-        if (await discover()) await ctx.provider.reload();
-      } catch (error) {
-        console.warn("kit-litellm: catalog refresh failed", error);
+        do {
+          pendingRefresh = false;
+          try {
+            if (await discover()) await ctx.provider.reload();
+          } catch (error) {
+            console.warn("kit-litellm: catalog refresh failed", error);
+          }
+        } while (pendingRefresh);
       } finally {
         refreshing = false;
       }
     }
+
+    // Initial discovery runs after registration so setup never stalls on a slow gateway; the
+    // fallback catalog is already published and is replaced only if discovery changes it.
+    void refreshCatalog();
 
     void (async () => {
       try {
