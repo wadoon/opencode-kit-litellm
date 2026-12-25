@@ -1,5 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { tmpdir } from "node:os";
 import plugin, { modelInputCapabilities } from "../dist/index.js";
 import { BASE_URL, FALLBACK_MODELS, ORIGIN, TOKEN_ENV } from "../dist/catalog.js";
 import { setupPlugin, waitFor } from "./plugin.js";
@@ -41,11 +44,16 @@ test("plugin default export identifies as opencode-kit-litellm and exposes setup
 });
 
 test("modelInputCapabilities narrows image input to known vision families", () => {
-  assert.deepEqual(modelInputCapabilities("kit.mistral-small-4-119b-a8b"), ["text"]);
-  assert.deepEqual(modelInputCapabilities("alias.simple-local"), ["text"]);
+  assert.deepEqual(modelInputCapabilities("kit.mistral-small-4-119b-a8b"), ["text", "image"]);
+  assert.deepEqual(modelInputCapabilities("alias.simple-local"), ["text", "image"]);
+  assert.deepEqual(modelInputCapabilities("alias.complex-local"), ["text", "image"]);
   assert.deepEqual(modelInputCapabilities("azure.gpt-6.1-sol"), ["text", "image"]);
   assert.deepEqual(modelInputCapabilities("google.CLAUDE-sonnet-5.5"), ["text", "image"]);
   assert.deepEqual(modelInputCapabilities("vendor.Gemini-4-argon"), ["text", "image"]);
+  assert.deepEqual(modelInputCapabilities("vendor.qwen3-vl-30b"), ["text", "image"]);
+  assert.deepEqual(modelInputCapabilities("vendor.Pixtral-Large"), ["text", "image"]);
+  assert.deepEqual(modelInputCapabilities("vendor.gemma-3-27b"), ["text", "image"]);
+  assert.deepEqual(modelInputCapabilities("kit.deepseek-v4-flash"), ["text"]);
 });
 
 test("setup registers the provider immediately with fallback models and auto activation", async () => {
@@ -66,7 +74,7 @@ test("setup registers the provider immediately with fallback models and auto act
     assert.deepEqual(provider.models.map((model) => model.id), FALLBACK_MODELS.map((model) => model.id));
     const local = provider.models.find((model) => model.id === "alias.simple-local");
     const gpt = provider.models.find((model) => model.id === "alias.simple-gpt");
-    assert.deepEqual(local?.capabilities.input, ["text"]);
+    assert.deepEqual(local?.capabilities.input, ["text", "image"]);
     assert.deepEqual(gpt?.capabilities.input, ["text", "image"]);
     assert.deepEqual(
       [...h.state.tools.keys()].sort(),
@@ -190,6 +198,14 @@ test("sanitize hook clamps reasoning effort and preserves config for unknown mod
     const unknownSnake = { reasoning_effort: "high" };
     await sanitize(sessionRequest("not-in-catalog", unknownSnake));
     assert.deepEqual(unknownSnake, { reasoning_effort: "high" });
+
+    const nonString = { reasoningEffort: 123 as unknown, reasoning_effort: { level: "high" } };
+    await sanitize(sessionRequest("alias.medium-gpt", nonString));
+    assert.deepEqual(nonString, {});
+
+    const nullEffort = { reasoningEffort: null };
+    await sanitize(sessionRequest("alias.medium-gpt", nullEffort));
+    assert.deepEqual(nullEffort, {});
   } finally {
     await h.dispose();
     restoreEnv();
@@ -333,6 +349,70 @@ test("transcribe handles data URLs with mime-derived filenames and rejects bad i
     }
   } finally {
     globalThis.fetch = originalFetch;
+    restoreEnv();
+  }
+});
+
+test("tts writes the returned audio into the session directory with a tts-<ts>.<ext> name", async () => {
+  const restoreEnv = cleanEnv();
+  const originalFetch = globalThis.fetch;
+  const dir = await mkdtemp(join(tmpdir(), "opencode-kit-tts-"));
+  const audio = new Uint8Array([1, 2, 3, 4]);
+  globalThis.fetch = (async () =>
+    new Response(audio, { status: 200, headers: { "content-type": "audio/mpeg" } })) as typeof fetch;
+  try {
+    const h = await setupPlugin({ sessionDir: dir });
+    try {
+      h.setToken("tts-key");
+      const tool = h.state.tools.get("tts")!;
+      const result = await tool.execute({ text: "hello" }, toolContext());
+      assert.equal(typeof result.metadata.path, "string");
+      const path = result.metadata.path as string;
+      assert.match(basename(path), /^tts-\d+\.mp3$/);
+      assert.deepEqual(new Uint8Array(await readFile(path)), audio);
+      assert.match(result.content, /Saved audio \(mp3, 4 bytes\) to /);
+    } finally {
+      await h.dispose();
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(dir, { recursive: true, force: true });
+    restoreEnv();
+  }
+});
+
+test("image_create saves multiple b64 PNGs with indexed image-<ts>-<i>.<ext> names", async () => {
+  const restoreEnv = cleanEnv();
+  const originalFetch = globalThis.fetch;
+  const dir = await mkdtemp(join(tmpdir(), "opencode-kit-image-"));
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 7, 8]);
+  const b64 = Buffer.from(png).toString("base64");
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ data: [{ b64_json: b64 }, { b64_json: b64 }] }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    })) as typeof fetch;
+  try {
+    const h = await setupPlugin({ sessionDir: dir });
+    try {
+      h.setToken("image-key");
+      const tool = h.state.tools.get("image_create")!;
+      const result = await tool.execute({ prompt: "a red fox", n: 2 }, toolContext());
+      assert.equal(result.metadata.paths.length, 2);
+      const [first, second] = result.metadata.paths as string[];
+      const firstMatch = /^image-(\d+)-0\.png$/.exec(basename(first!));
+      const secondMatch = /^image-(\d+)-1\.png$/.exec(basename(second!));
+      assert.ok(firstMatch);
+      assert.ok(secondMatch);
+      assert.equal(firstMatch[1], secondMatch[1]);
+      assert.deepEqual(new Uint8Array(await readFile(first!)), png);
+      assert.deepEqual(new Uint8Array(await readFile(second!)), png);
+    } finally {
+      await h.dispose();
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+    await rm(dir, { recursive: true, force: true });
     restoreEnv();
   }
 });

@@ -41,10 +41,11 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-const VISION_MODEL_RE = /(gpt|claude|gemini)/i;
+const VISION_MODEL_RE = /(gpt|claude|gemini|gemma|mistral|pixtral|glm|qwen.*vl|vl|vision|omni)/i;
 
 export function modelInputCapabilities(modelId: string): string[] {
-  return VISION_MODEL_RE.test(modelId) ? ["text", "image"] : ["text"];
+  const isAlias = modelId.toLowerCase().startsWith("alias.");
+  return isAlias || VISION_MODEL_RE.test(modelId) ? ["text", "image"] : ["text"];
 }
 
 function modelInfo(model: CatalogModel): Model.Info {
@@ -545,8 +546,13 @@ export default Plugin.define({
     // agent loop plus compaction, title generation, and synthetic requests.
     const sanitize = (event: SessionRequest) => {
       const options = event.options;
+      if (!("reasoningEffort" in options) && !("reasoning_effort" in options)) return;
       const requested = options.reasoningEffort ?? options.reasoning_effort;
-      if (typeof requested !== "string") return;
+      if (typeof requested !== "string") {
+        delete options.reasoningEffort;
+        delete options.reasoning_effort;
+        return;
+      }
 
       const model = catalog.models.find((entry) => entry.id === event.model.id);
       const mapped = mapReasoningEffort(requested, model);

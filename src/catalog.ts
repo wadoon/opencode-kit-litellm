@@ -135,9 +135,34 @@ export function resolveToken(
   return envKey ? envKey : undefined;
 }
 
-function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+function timeoutError(label: string, timeoutMs: number): Error {
+  const error = new Error(`${label} timed out after ${timeoutMs / 1000}s`);
+  error.name = "TimeoutError";
+  return error;
+}
+
+export function withTimeout(
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+  label = "Operation",
+): AbortSignal {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(timeoutError(label, timeoutMs)), timeoutMs);
+  timer.unref?.();
+  return signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+}
+
+function isTimeoutReason(reason: unknown): reason is Error {
+  return (
+    reason instanceof Error &&
+    reason.name === "TimeoutError" &&
+    reason.message.includes(" timed out after ")
+  );
+}
+
+function rethrowTimeout(signal: AbortSignal, error: unknown): never {
+  if (signal.aborted && isTimeoutReason(signal.reason)) throw signal.reason;
+  throw error;
 }
 
 function isAbortLike(error: unknown, signal?: AbortSignal): boolean {
@@ -157,6 +182,7 @@ async function parseJsonResponse(
   try {
     return await response.json();
   } catch (error) {
+    if (signal?.aborted && isTimeoutReason(signal.reason)) throw signal.reason;
     if (isAbortLike(error, signal)) throw error;
     throw new Error(`malformed ${label} response: invalid JSON`);
   }
@@ -198,15 +224,20 @@ type GatewayPostInput = {
 async function gatewayPost(
   input: GatewayPostInput,
 ): Promise<{ response: Response; signal: AbortSignal }> {
-  const signal = withTimeout(input.signal, input.timeoutMs ?? JSON_TIMEOUT_MS);
+  const signal = withTimeout(input.signal, input.timeoutMs ?? JSON_TIMEOUT_MS, input.label);
   const headers: Record<string, string> = { Authorization: `Bearer ${input.token}` };
   if (input.contentType) headers["Content-Type"] = input.contentType;
-  const response = await input.fetchImpl(`${ORIGIN}${input.path}`, {
-    method: "POST",
-    headers,
-    body: input.json !== undefined ? JSON.stringify(input.json) : input.body,
-    signal,
-  });
+  let response: Response;
+  try {
+    response = await input.fetchImpl(`${ORIGIN}${input.path}`, {
+      method: "POST",
+      headers,
+      body: input.json !== undefined ? JSON.stringify(input.json) : input.body,
+      signal,
+    });
+  } catch (error) {
+    rethrowTimeout(signal, error);
+  }
   if (!response.ok) throw await httpError(input.label, response);
   return { response, signal };
 }
@@ -238,12 +269,17 @@ export async function fetchLiveModels(
   signal?: AbortSignal,
   fetchImpl: typeof fetch = fetch,
 ): Promise<CatalogModel[]> {
-  const timedSignal = withTimeout(signal, DISCOVERY_TIMEOUT_MS);
-  const response = await fetchImpl(`${ORIGIN}/v1/models`, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${token}` },
-    signal: timedSignal,
-  });
+  const timedSignal = withTimeout(signal, DISCOVERY_TIMEOUT_MS, "Model discovery");
+  let response: Response;
+  try {
+    response = await fetchImpl(`${ORIGIN}/v1/models`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: timedSignal,
+    });
+  } catch (error) {
+    rethrowTimeout(timedSignal, error);
+  }
   if (!response.ok) {
     throw await httpError("Model discovery", response);
   }
@@ -499,7 +535,7 @@ export async function speech(
   if (opts.voice !== undefined) payload.voice = opts.voice;
   if (opts.speed !== undefined) payload.speed = opts.speed;
 
-  const { response } = await gatewayPost({
+  const { response, signal: timedSignal } = await gatewayPost({
     label: "Speech synthesis",
     path: "/v1/audio/speech",
     token,
@@ -516,8 +552,14 @@ export async function speech(
       `Speech synthesis returned a non-audio response (content-type: ${contentType || "missing"})`,
     );
   }
+  let body: ArrayBuffer;
+  try {
+    body = await response.arrayBuffer();
+  } catch (error) {
+    rethrowTimeout(timedSignal, error);
+  }
   return {
-    bytes: new Uint8Array(await response.arrayBuffer()),
+    bytes: new Uint8Array(body),
     contentType,
     ext: extensionForContentType(contentType, opts.format ?? "mp3"),
   };
@@ -555,9 +597,15 @@ export async function transcribe(
 
   const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
   if (contentType.startsWith("text/plain")) {
-    const text = (await response.text()).trim();
+    let raw: string;
+    try {
+      raw = await response.text();
+    } catch (error) {
+      rethrowTimeout(timedSignal, error);
+    }
+    const text = raw.trim();
     if (!text) {
-      throw new Error("malformed /v1/audio/transcriptions response: empty text");
+      throw new Error("no speech detected in transcription");
     }
     return text;
   }
@@ -572,7 +620,7 @@ export async function transcribe(
   }
   const trimmed = text.trim();
   if (!trimmed) {
-    throw new Error("malformed /v1/audio/transcriptions response: empty text");
+    throw new Error("no speech detected in transcription");
   }
   return trimmed;
 }
@@ -625,20 +673,35 @@ function sniffImageExtension(bytes: Uint8Array): string | undefined {
   return undefined;
 }
 
+function safeUrlLabel(url: string): string {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return "invalid URL";
+  }
+}
+
 async function downloadImage(
   url: string,
   token: string,
   signal: AbortSignal | undefined,
   fetchImpl: typeof fetch,
 ): Promise<{ bytes: Uint8Array; ext: string }> {
-  const timedSignal = withTimeout(signal, MEDIA_TIMEOUT_MS);
-  const response = await fetchImpl(url, {
-    method: "GET",
-    headers: { Authorization: `Bearer ${token}` },
-    signal: timedSignal,
-  });
+  const label = `Image download (${safeUrlLabel(url)})`;
+  const timedSignal = withTimeout(signal, MEDIA_TIMEOUT_MS, label);
+  let response: Response;
+  try {
+    response = await fetchImpl(url, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: timedSignal,
+    });
+  } catch (error) {
+    rethrowTimeout(timedSignal, error);
+  }
   if (!response.ok) {
-    throw await httpError(`Image download (${url})`, response);
+    throw await httpError(label, response);
   }
   const contentType = (response.headers.get("content-type") ?? "").trim();
   const ext = imageExtensionForContentType(contentType);
@@ -647,7 +710,13 @@ async function downloadImage(
       `Image download returned a non-image response (content-type: ${contentType || "missing"})`,
     );
   }
-  return { bytes: new Uint8Array(await response.arrayBuffer()), ext };
+  let body: ArrayBuffer;
+  try {
+    body = await response.arrayBuffer();
+  } catch (error) {
+    rethrowTimeout(timedSignal, error);
+  }
+  return { bytes: new Uint8Array(body), ext };
 }
 
 export async function generateImages(

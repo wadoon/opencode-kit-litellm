@@ -89,6 +89,8 @@ Tool failures return a readable error message instead of throwing.
   in the active catalog.
 - The default context ceilings are conservative, so long prompts may be truncated
   earlier than necessary.
+- Vision capability is a name-based heuristic; override it per model via
+  `provider.kit-litellm.models.<id>.capabilities.input` if the guess is wrong.
 - Endpoint availability follows the LiteLLM routes enabled by KIT; if a route
   (for example `/v1/rerank`, `/v1/audio/*`, or `/v1/images/*`) is disabled, the
   corresponding tool returns a readable error.

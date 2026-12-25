@@ -11,6 +11,7 @@ import {
   mapReasoningEffort,
   catalogSignature,
   resolveToken,
+  withTimeout,
   fetchLiveModels,
   rerank,
   cosine,
@@ -703,13 +704,22 @@ test("transcribe throws on non-2xx and missing text", async () => {
       return true;
     });
 
-    for (const body of ["{}", JSON.stringify({ text: "" }), JSON.stringify({ text: "   " }), "not json"]) {
+    for (const [body, expected] of [
+      ["{}", /missing text/i],
+      ["not json", /malformed/i],
+      [JSON.stringify({ text: "" }), /no speech detected/i],
+      [JSON.stringify({ text: "   " }), /no speech detected/i],
+    ] as const) {
       globalThis.fetch = (async () =>
         new Response(body, {
           status: 200,
           headers: { "content-type": "application/json" },
         })) as typeof fetch;
-      await assert.rejects(() => transcribe(new Uint8Array([1]), "a.mp3", "tok", {}), Error, body);
+      await assert.rejects(
+        () => transcribe(new Uint8Array([1]), "a.mp3", "tok", {}),
+        expected,
+        body,
+      );
     }
 
     globalThis.fetch = (async () =>
@@ -717,7 +727,10 @@ test("transcribe throws on non-2xx and missing text", async () => {
         status: 200,
         headers: { "content-type": "text/plain" },
       })) as typeof fetch;
-    await assert.rejects(() => transcribe(new Uint8Array([1]), "a.mp3", "tok", {}), Error);
+    await assert.rejects(
+      () => transcribe(new Uint8Array([1]), "a.mp3", "tok", {}),
+      /no speech detected/i,
+    );
   } finally {
     globalThis.fetch = original;
   }
@@ -1005,6 +1018,50 @@ test("generateImages downloads URL images in parallel and preserves response ord
     }
     globalThis.fetch = original;
   }
+});
+
+test("image download errors strip presigned query parameters from the URL", async () => {
+  const original = globalThis.fetch;
+  let calls = 0;
+  try {
+    globalThis.fetch = (async () => {
+      calls++;
+      if (calls === 1) {
+        return new Response(JSON.stringify({
+          data: [{
+            url: "https://litellm.scc.kit.edu:8443/files/out.png?X-Amz-Signature=SECRETSIG&X-Amz-Credential=CRED",
+          }],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response("forbidden", { status: 403 });
+    }) as typeof fetch;
+    await assert.rejects(() => generateImages("p", "tok", {}), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /Image download \(https:\/\/litellm\.scc\.kit\.edu:8443\/files\/out\.png\)/);
+      assert.match(err.message, /403/);
+      assert.doesNotMatch(err.message, /SECRETSIG|CRED|\?/);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("withTimeout names the operation and limit on timeout and preserves caller aborts", async () => {
+  const timed = withTimeout(undefined, 10, "Rerank");
+  assert.equal(timed.aborted, false);
+  await new Promise<void>((resolve) => timed.addEventListener("abort", () => resolve(), { once: true }));
+  assert.equal(timed.aborted, true);
+  assert.ok(timed.reason instanceof Error);
+  assert.equal(timed.reason.name, "TimeoutError");
+  assert.equal(timed.reason.message, "Rerank timed out after 0.01s");
+
+  const caller = new AbortController();
+  const composed = withTimeout(caller.signal, 10_000, "Embeddings request");
+  const cancellation = new Error("caller cancelled");
+  caller.abort(cancellation);
+  assert.equal(composed.aborted, true);
+  assert.equal(composed.reason, cancellation);
 });
 
 test("non-2xx error messages include a capped body snippet with secrets scrubbed", async () => {

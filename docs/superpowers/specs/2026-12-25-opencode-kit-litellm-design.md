@@ -177,7 +177,10 @@ Local reads go through `ctx.permission.assert` (read action). A size guard
 Input: `prompt` (required), optional `size` (e.g. `1024x1024`), `n` (1–4),
 `model`. Handles both response shapes: `b64_json` is decoded and saved; a URL
 is downloaded and saved. Files land in the session directory as
-`image-<timestamp>.png`; `content` lists absolute paths.
+`image-<timestamp>.<ext>` (with `-<i>` before the extension for multiple
+images), where the extension follows the format (`.png`, `.jpg`, `.webp`,
+`.gif`, `.avif`, `.svg`); `content` lists absolute paths. `b64_json` magic-byte
+sniffing recognizes PNG/JPEG/WebP/GIF only (AVIF and SVG arrive via URL).
 
 ## Implementation notes
 
