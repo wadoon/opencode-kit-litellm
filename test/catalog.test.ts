@@ -15,6 +15,12 @@ import {
   cosine,
   similarity,
   countTokens,
+  speech,
+  transcribe,
+  generateImages,
+  DEFAULT_TTS_MODEL,
+  DEFAULT_STT_MODEL,
+  DEFAULT_IMAGE_MODEL,
   type CatalogModel,
 } from "../dist/catalog.js";
 
@@ -431,6 +437,398 @@ test("countTokens non-2xx throws an error containing the status", async () => {
     await assert.rejects(() => countTokens("m", "hi", "tok"), (err: unknown) => {
       assert.ok(err instanceof Error);
       assert.match(err.message, /500/);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("speech sends the documented request and returns audio bytes with ext mp3", async () => {
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  let seenUrl: string | undefined;
+  let seenMethod: string | undefined;
+  let seenAuth: string | null = null;
+  let seenSignal: AbortSignal | undefined;
+  let seenBody: unknown;
+  try {
+    globalThis.fetch = (async (input, init) => {
+      seenUrl = input instanceof Request ? input.url : String(input);
+      seenMethod = init?.method;
+      seenAuth = new Headers(init?.headers).get("authorization");
+      seenSignal = init?.signal ?? undefined;
+      seenBody = JSON.parse(String(init?.body));
+      return new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { "content-type": "audio/mpeg" },
+      });
+    }) as typeof fetch;
+
+    const result = await speech("hello world", "secret-token", {}, controller.signal);
+    assert.equal(seenUrl, `${ORIGIN}/v1/audio/speech`);
+    assert.equal(seenMethod, "POST");
+    assert.equal(seenAuth, "Bearer secret-token");
+    assert.equal(seenSignal, controller.signal);
+    assert.deepEqual(seenBody, {
+      model: DEFAULT_TTS_MODEL,
+      input: "hello world",
+      response_format: "mp3",
+    });
+    assert.deepEqual(result.bytes, new Uint8Array([1, 2, 3]));
+    assert.equal(result.contentType, "audio/mpeg");
+    assert.equal(result.ext, "mp3");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("speech forwards options and maps audio content-types to extensions", async () => {
+  const original = globalThis.fetch;
+  const cases: [string, string, string][] = [
+    ["audio/wav", "wav", "wav"],
+    ["audio/x-wav", "wav", "wav"],
+    ["audio/opus", "opus", "opus"],
+    ["audio/aac", "aac", "aac"],
+    ["audio/flac", "flac", "flac"],
+    ["audio/mpeg; charset=binary", "mp3", "mp3"],
+  ];
+  try {
+    for (const [contentType, expectedExt, format] of cases) {
+      let seenBody: unknown;
+      globalThis.fetch = (async (_input, init) => {
+        seenBody = JSON.parse(String(init?.body));
+        return new Response(new Uint8Array([9, 8]), {
+          status: 200,
+          headers: { "content-type": contentType },
+        });
+      }) as typeof fetch;
+      const result = await speech("hi", "tok", {
+        model: "custom-tts",
+        voice: "alloy",
+        format,
+        speed: 1.5,
+      });
+      assert.deepEqual(seenBody, {
+        model: "custom-tts",
+        input: "hi",
+        voice: "alloy",
+        response_format: format,
+        speed: 1.5,
+      });
+      assert.equal(result.ext, expectedExt, contentType);
+      assert.equal(result.contentType, contentType);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("speech rejects an HTML page returned with HTTP 200", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () =>
+      new Response("<!doctype html><html><body>login</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      })) as typeof fetch;
+    await assert.rejects(() => speech("hi", "tok", {}), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /audio|content-type/i);
+      return true;
+    });
+
+    globalThis.fetch = (async () => new Response("no content type", { status: 200 })) as typeof fetch;
+    await assert.rejects(() => speech("hi", "tok", {}), Error);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("speech non-2xx throws an error containing the status", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response("unauthorized", { status: 401 })) as typeof fetch;
+    await assert.rejects(() => speech("hi", "tok", {}), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /401/);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("transcribe sends multipart form data and returns JSON text", async () => {
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  let seenUrl: string | undefined;
+  let seenMethod: string | undefined;
+  let seenAuth: string | null = null;
+  let seenSignal: AbortSignal | undefined;
+  let seenContentType: string | null = null;
+  let seenBody: FormData | undefined;
+  try {
+    globalThis.fetch = (async (input, init) => {
+      seenUrl = input instanceof Request ? input.url : String(input);
+      seenMethod = init?.method;
+      seenAuth = new Headers(init?.headers).get("authorization");
+      seenContentType = new Headers(init?.headers).get("content-type");
+      seenSignal = init?.signal ?? undefined;
+      seenBody = init?.body instanceof FormData ? init.body : undefined;
+      return new Response(JSON.stringify({ text: "hello transcription" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const audio = new TextEncoder().encode("fake audio bytes");
+    const text = await transcribe(
+      audio,
+      "clip.mp3",
+      "secret-token",
+      { language: "de" },
+      controller.signal,
+    );
+    assert.equal(text, "hello transcription");
+    assert.equal(seenUrl, `${ORIGIN}/v1/audio/transcriptions`);
+    assert.equal(seenMethod, "POST");
+    assert.equal(seenAuth, "Bearer secret-token");
+    assert.equal(seenSignal, controller.signal);
+    assert.equal(seenContentType, null);
+    assert.ok(seenBody);
+    assert.equal(seenBody.get("model"), DEFAULT_STT_MODEL);
+    assert.equal(seenBody.get("language"), "de");
+    assert.equal(seenBody.get("response_format"), "json");
+    const file = seenBody.get("file");
+    assert.ok(file instanceof Blob);
+    assert.equal((file as File).name, "clip.mp3");
+    assert.equal(await file.text(), "fake audio bytes");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("transcribe omits language when unset, uses custom model, and accepts text/plain", async () => {
+  const original = globalThis.fetch;
+  try {
+    let seenBody: FormData | undefined;
+    globalThis.fetch = (async (_input, init) => {
+      seenBody = init?.body instanceof FormData ? init.body : undefined;
+      return new Response("plain text result", {
+        status: 200,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }) as typeof fetch;
+    const text = await transcribe(new Uint8Array([1]), "a.wav", "tok", { model: "custom-stt" });
+    assert.equal(text, "plain text result");
+    assert.ok(seenBody);
+    assert.equal(seenBody.get("model"), "custom-stt");
+    assert.equal(seenBody.has("language"), false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("transcribe throws on non-2xx and missing text", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response("bad request", { status: 400 })) as typeof fetch;
+    await assert.rejects(() => transcribe(new Uint8Array([1]), "a.mp3", "tok", {}), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /400/);
+      return true;
+    });
+
+    for (const body of ["{}", JSON.stringify({ text: "" }), "not json"]) {
+      globalThis.fetch = (async () =>
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+      await assert.rejects(() => transcribe(new Uint8Array([1]), "a.mp3", "tok", {}), Error, body);
+    }
+
+    globalThis.fetch = (async () =>
+      new Response("   ", {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      })) as typeof fetch;
+    await assert.rejects(() => transcribe(new Uint8Array([1]), "a.mp3", "tok", {}), Error);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("generateImages decodes b64_json responses to bytes", async () => {
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  let seenUrl: string | undefined;
+  let seenMethod: string | undefined;
+  let seenAuth: string | null = null;
+  let seenSignal: AbortSignal | undefined;
+  let seenBody: unknown;
+  try {
+    const payload = new Uint8Array([137, 80, 78, 71, 1, 2, 3]);
+    const b64 = Buffer.from(payload).toString("base64");
+    globalThis.fetch = (async (input, init) => {
+      seenUrl = input instanceof Request ? input.url : String(input);
+      seenMethod = init?.method;
+      seenAuth = new Headers(init?.headers).get("authorization");
+      seenSignal = init?.signal ?? undefined;
+      seenBody = JSON.parse(String(init?.body));
+      return new Response(JSON.stringify({ data: [{ b64_json: b64 }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const images = await generateImages("a red fox", "secret-token", {}, controller.signal);
+    assert.equal(seenUrl, `${ORIGIN}/v1/images/generations`);
+    assert.equal(seenMethod, "POST");
+    assert.equal(seenAuth, "Bearer secret-token");
+    assert.equal(seenSignal, controller.signal);
+    assert.deepEqual(seenBody, { model: DEFAULT_IMAGE_MODEL, prompt: "a red fox" });
+    assert.equal(images.length, 1);
+    assert.deepEqual(images[0]!.bytes, payload);
+    assert.equal(images[0]!.ext, "png");
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("generateImages forwards size and n and downloads URL results with bearer auth", async () => {
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  const calls: { url: string; method: string | undefined; auth: string | null; signal: AbortSignal | undefined }[] = [];
+  try {
+    const imageBytes = new Uint8Array([255, 216, 255, 224]);
+    globalThis.fetch = (async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      calls.push({
+        url,
+        method: init?.method,
+        auth: new Headers(init?.headers).get("authorization"),
+        signal: init?.signal ?? undefined,
+      });
+      if (calls.length === 1) {
+        return new Response(JSON.stringify({
+          data: [
+            { url: "https://litellm.scc.kit.edu/files/one.jpg" },
+            { url: "https://litellm.scc.kit.edu/files/two.png" },
+          ],
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      if (url.endsWith("one.jpg")) {
+        return new Response(imageBytes, { status: 200, headers: { "content-type": "image/jpeg" } });
+      }
+      return new Response(new Uint8Array([1, 2]), { status: 200, headers: { "content-type": "image/png" } });
+    }) as typeof fetch;
+
+    const images = await generateImages("a cat", "secret-token", {
+      model: "custom-image",
+      size: "1024x1024",
+      n: 2,
+    }, controller.signal);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0]!.url, `${ORIGIN}/v1/images/generations`);
+    assert.equal(calls[0]!.method, "POST");
+    assert.equal(calls[0]!.auth, "Bearer secret-token");
+    assert.equal(calls[0]!.signal, controller.signal);
+    assert.equal(calls[1]!.url, "https://litellm.scc.kit.edu/files/one.jpg");
+    assert.equal(calls[1]!.auth, "Bearer secret-token");
+    assert.equal(calls[1]!.signal, controller.signal);
+    assert.equal(calls[2]!.url, "https://litellm.scc.kit.edu/files/two.png");
+    assert.equal(calls[2]!.auth, "Bearer secret-token");
+    assert.equal(images.length, 2);
+    assert.deepEqual(images[0]!.bytes, imageBytes);
+    assert.equal(images[0]!.ext, "jpg");
+    assert.deepEqual(images[1]!.bytes, new Uint8Array([1, 2]));
+    assert.equal(images[1]!.ext, "png");
+
+    const bodies: unknown[] = [];
+    calls.length = 0;
+    globalThis.fetch = (async (_input, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ data: [{ b64_json: Buffer.from("x").toString("base64") }] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+    const single = await generateImages("p", "tok", { size: "512x512", n: 1 });
+    assert.deepEqual(bodies, [{ model: DEFAULT_IMAGE_MODEL, prompt: "p", size: "512x512", n: 1 }]);
+    assert.equal(single.length, 1);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("generateImages throws readable errors for empty data, malformed items, and non-image downloads", async () => {
+  const original = globalThis.fetch;
+  try {
+    const bodies = [
+      "{}",
+      JSON.stringify({ data: [] }),
+      JSON.stringify({ data: "nope" }),
+      "not json",
+    ];
+    for (const body of bodies) {
+      globalThis.fetch = (async () =>
+        new Response(body, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as typeof fetch;
+      await assert.rejects(() => generateImages("p", "tok", {}), Error, body);
+    }
+
+    globalThis.fetch = (async () =>
+      new Response(JSON.stringify({ data: [{}] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as typeof fetch;
+    await assert.rejects(() => generateImages("p", "tok", {}), Error);
+
+    globalThis.fetch = (async () => new Response("rate limited", { status: 429 })) as typeof fetch;
+    await assert.rejects(() => generateImages("p", "tok", {}), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /429/);
+      return true;
+    });
+
+    let call = 0;
+    globalThis.fetch = (async () => {
+      call++;
+      if (call === 1) {
+        return new Response(JSON.stringify({ data: [{ url: "https://litellm.scc.kit.edu/error" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("<html>not an image</html>", {
+        status: 200,
+        headers: { "content-type": "text/html" },
+      });
+    }) as typeof fetch;
+    await assert.rejects(() => generateImages("p", "tok", {}), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /image|content-type/i);
+      return true;
+    });
+
+    call = 0;
+    globalThis.fetch = (async () => {
+      call++;
+      if (call === 1) {
+        return new Response(JSON.stringify({ data: [{ url: "https://litellm.scc.kit.edu/404" }] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response("missing", { status: 404 });
+    }) as typeof fetch;
+    await assert.rejects(() => generateImages("p", "tok", {}), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /404/);
       return true;
     });
   } finally {
