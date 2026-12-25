@@ -1,3 +1,5 @@
+/// <reference types="node" />
+
 export const TOKEN_ENV = "KIT_LITELLM_API_KEY";
 export const ORIGIN = "https://litellm.scc.kit.edu";
 export const BASE_URL = `${ORIGIN}/v1`;
@@ -88,4 +90,52 @@ export function resolveToken(
   if (credentialKey) return credentialKey;
   const envKey = env?.trim();
   return envKey ? envKey : undefined;
+}
+
+export async function fetchLiveModels(
+  token: string,
+  signal?: AbortSignal,
+  fetchImpl: typeof fetch = fetch,
+): Promise<CatalogModel[]> {
+  const response = await fetchImpl(`${ORIGIN}/v1/models`, {
+    method: "GET",
+    headers: { Authorization: `Bearer ${token}` },
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`Model discovery failed with HTTP ${response.status}`);
+  }
+
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    throw new Error("malformed /v1/models response: invalid JSON");
+  }
+  if (
+    typeof body !== "object" ||
+    body === null ||
+    !Array.isArray((body as { data?: unknown }).data)
+  ) {
+    throw new Error("malformed /v1/models response: expected an object with a data array");
+  }
+
+  const seen = new Set<string>();
+  const models: CatalogModel[] = [];
+  for (const raw of (body as { data: unknown[] }).data) {
+    if (typeof raw !== "object" || raw === null) continue;
+    const entry = raw as { id?: unknown; max_tokens?: unknown };
+    if (typeof entry.id !== "string") continue;
+    const id = entry.id;
+    if (!isChatModel(id) || seen.has(id)) continue;
+    seen.add(id);
+
+    const maxTokens = entry.max_tokens;
+    const contextWindow =
+      typeof maxTokens === "number" && Number.isInteger(maxTokens) && maxTokens > 0
+        ? maxTokens
+        : DEFAULT_CONTEXT;
+    models.push({ id, label: id, contextWindow });
+  }
+  return models;
 }

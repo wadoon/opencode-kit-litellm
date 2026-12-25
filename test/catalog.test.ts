@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   FALLBACK_MODELS,
+  ORIGIN,
   isChatModel,
   DEFAULT_CONTEXT,
   outputCap,
@@ -9,6 +10,7 @@ import {
   variantsFor,
   catalogSignature,
   resolveToken,
+  fetchLiveModels,
   type CatalogModel,
 } from "../dist/catalog.js";
 
@@ -93,4 +95,83 @@ test("resolveToken trims and prefers credential key over env", () => {
   assert.equal(resolveToken(undefined, undefined), undefined);
   assert.equal(resolveToken({}, "   "), undefined);
   assert.equal(resolveToken({ key: " \t\n " }, ""), undefined);
+});
+
+test("fetchLiveModels throws an error containing the HTTP status on 401", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response("unauthorized", { status: 401 })) as typeof fetch;
+    await assert.rejects(() => fetchLiveModels("bad-token"), (err: unknown) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /401/);
+      return true;
+    });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("fetchLiveModels throws a malformed-body error on invalid payloads", async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const body of ["{}", "[]", "null", JSON.stringify({ data: "nope" }), "not json"]) {
+      globalThis.fetch = (async () => new Response(body, { status: 200 })) as typeof fetch;
+      await assert.rejects(() => fetchLiveModels("tok"), /malformed/i, body);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("fetchLiveModels requests /v1/models with bearer auth and filters, maps, dedupes", async () => {
+  const original = globalThis.fetch;
+  const controller = new AbortController();
+  let seenUrl: string | undefined;
+  let seenAuth: string | null = null;
+  let seenSignal: AbortSignal | undefined;
+  try {
+    globalThis.fetch = (async (input, init) => {
+      seenUrl = input instanceof Request ? input.url : String(input);
+      seenAuth = new Headers(init?.headers).get("authorization");
+      seenSignal = init?.signal ?? undefined;
+      return new Response(JSON.stringify({
+        data: [
+          { id: "azure.gpt-6.1-sol", max_tokens: 262144 },
+          { id: "kit.mistral-small-4-119b-a8b" },
+          { id: "kit.qwen3-embedding-8b", max_tokens: 8192 },
+          { id: "kit.whisper-large-v3" },
+          { id: "azure.gpt-6.1-sol", max_tokens: 4096 },
+          { id: 42 },
+          { id: "kit.deepseek-v4-flash", max_tokens: 0 },
+          { id: "kit.glm-5.3-flash", max_tokens: 1234.5 },
+          { id: "alias.medium-local", max_tokens: -5 },
+        ],
+      }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+
+    const models = await fetchLiveModels("secret-token", controller.signal);
+    assert.equal(seenUrl, `${ORIGIN}/v1/models`);
+    assert.equal(seenAuth, "Bearer secret-token");
+    assert.equal(seenSignal, controller.signal);
+    assert.deepEqual(models, [
+      { id: "azure.gpt-6.1-sol", label: "azure.gpt-6.1-sol", contextWindow: 262144 },
+      { id: "kit.mistral-small-4-119b-a8b", label: "kit.mistral-small-4-119b-a8b", contextWindow: DEFAULT_CONTEXT },
+      { id: "kit.deepseek-v4-flash", label: "kit.deepseek-v4-flash", contextWindow: DEFAULT_CONTEXT },
+      { id: "kit.glm-5.3-flash", label: "kit.glm-5.3-flash", contextWindow: DEFAULT_CONTEXT },
+      { id: "alias.medium-local", label: "alias.medium-local", contextWindow: DEFAULT_CONTEXT },
+    ]);
+    for (const model of models) assert.equal("unverified" in model, false);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("fetchLiveModels returns an empty array when data has no chat models", async () => {
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response(JSON.stringify({ data: [] }), { status: 200 })) as typeof fetch;
+    assert.deepEqual(await fetchLiveModels("tok"), []);
+  } finally {
+    globalThis.fetch = original;
+  }
 });
