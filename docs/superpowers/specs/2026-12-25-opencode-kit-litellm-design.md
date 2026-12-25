@@ -66,7 +66,7 @@ alias scheme (ZML KI-Toolbox API guide; aliases survive deployment swaps):
 
 | Tier | Local | GPT | Claude |
 |---|---|---|---|
-| simple | `alias.simple-local` (Mistral 4 Small) | `alias.simple-gpt` (GPT-6 Luna) | `alias.simple-claude` (Claude Haiku 5.5) |
+| simple | `alias.simple-local` (Mistral Small 4) | `alias.simple-gpt` (GPT-6 Luna) | `alias.simple-claude` (Claude Haiku 5.5) |
 | medium | `alias.medium-local` (DeepSeek V4 Flash) | `alias.medium-gpt` (GPT-5.6 Terra) | `alias.medium-claude` (Claude Sonnet 5.5) |
 | complex | `alias.complex-local` (GLM-5.3 Flash) | `alias.complex-gpt` (GPT-6.1 Sol) | `alias.complex-claude` (Claude Opus 5.5) |
 
@@ -90,9 +90,10 @@ Fallback limits are **conservative defaults: 131,072 context / 16,384 output**
 
 Non-chat models are excluded from the picker by id heuristics:
 `embed`, `rerank`, `whisper`, `tts`, `voxtral`, `audio`, `dall-e`, `flux`,
-`image`. The four tool default models (`kit.qwen3-reranker-8b`,
-`kit.voxtral-4b-tts-2603`, `kit.whisper-large-v3`, `kit.flux-3-image-klein`)
-are always excluded. They remain callable through their tools.
+`image`. The five tool default models (`kit.qwen3-reranker-8b`,
+`kit.voxtral-4b-tts-2603`, `kit.whisper-large-v3`, `kit.flux-3-image-klein`,
+`kit.qwen3-embedding-8b`) are always excluded. They remain callable through
+their tools.
 
 ## Reasoning variants
 
@@ -104,9 +105,10 @@ are always excluded. They remain callable through their tools.
   family (o-series / gpt-5+, claude thinking, deepseek-r1/v4, glm, gemini
   thinking); unknown models get none, so the backend default applies.
 - Session hooks (`context`, `compaction`, `generate`, `title`) map the selected
-  variant to `reasoning_effort` and clamp unknown levels to the nearest
-  supported one. A backend 400 on reasoning degrades to plain chat; it never
-  breaks the turn.
+  variant to `reasoning_effort`. A requested effort level that is not a
+  published variant is clamped to the nearest published level (ties prefer the
+  higher level); models with no variants, or not in the active catalog, are left
+  untouched so the user's configured option is preserved.
 
 ## Tools
 
@@ -177,6 +179,19 @@ Input: `prompt` (required), optional `size` (e.g. `1024x1024`), `n` (1–4),
 is downloaded and saved. Files land in the session directory as
 `image-<timestamp>.png`; `content` lists absolute paths.
 
+## Implementation notes
+
+- Gateway calls share one POST helper with per-call timeouts (discovery 10 s,
+  JSON endpoints 60 s, media endpoints 300 s). Non-2xx errors include a body
+  snippet capped at 200 characters with `Bearer` tokens and long key-like
+  strings scrubbed. Aborted or timed-out response body reads propagate as abort
+  errors rather than being reported as malformed JSON.
+- Discovery is tied to the plugin watch abort signal, so disposing the plugin
+  cancels an in-flight discovery and no late `provider.reload()` fires.
+- `generateImages` maps image content-types to file extensions, sniffs decoded
+  `b64_json` magic bytes (PNG/JPEG/WebP/GIF), rejects non-image payloads, and
+  downloads URL entries in parallel while preserving their order.
+
 ## Error handling
 
 - Discovery failures: keep last good catalog, deduplicated one-line warnings.
@@ -189,8 +204,14 @@ is downloaded and saved. Files land in the session directory as
 ## Testing
 
 - `test/catalog.test.ts` with node:test and mocked fetch: filtering heuristics,
-  fallback catalog shape, signature/change detection, rerank ordering, cosine
-  similarity ranking, reasoning-family heuristics, variant clamping.
+  fallback catalog shape, signature/change detection, rerank ordering and index
+  bounds, cosine similarity ranking, reasoning-family heuristics, effort
+  clamping, abort-aware parsing, secret scrubbing, image sniffing, and the
+  injected `fetchImpl` seam.
+- `test/plugin.test.ts` with a minimal fake Context harness (`test/plugin.ts`):
+  provider registration, live discovery and reload, deduplicated warnings,
+  reasoning hook clamping/preservation, Bearer trimming, tool happy/failure
+  paths, and dispose cleanup.
 - No live tests against the gateway (requires a key). Manual smoke test:
   `"plugins": ["./dist"]` in `opencode.jsonc` with `KIT_LITELLM_API_KEY` set.
 

@@ -54,6 +54,16 @@ the credential changes, and every 10 minutes. Live models take precedence over
 the fallback aliases, retired aliases disappear, and non-chat models are filtered
 out of the picker (they remain available through their tools).
 
+## Reasoning variants
+
+Reasoning-capable models expose `low`, `medium`, and `high` variants: the bundled
+aliases always get them, and live models get them only when their id matches a
+known reasoning family (GPT-5+/GPT-6/o-series, Claude, DeepSeek, GLM, Gemini).
+The variants are a heuristic because `/v1/models` carries no capability metadata.
+Unknown models — including models not in the active catalog — get no variants,
+and any effort level outside the published set is clamped to the nearest
+published level.
+
 ## Tools
 
 Each tool accepts an optional `model` input to override its default.
@@ -67,12 +77,16 @@ Each tool accepts an optional `model` input to override its default.
 | `similarity` | `POST /v1/embeddings` | `kit.qwen3-embedding-8b` | Query + documents → cosine similarity, ranked most-similar-first with scores. |
 | `count_tokens` | `POST /utils/token_counter` | current session model | Text → token count and the model's context window, reporting whether the text fits. |
 
+`tts` and `image_create` write their output files into the session directory and
+return the absolute paths; the files persist there like any other session file.
 Tool failures return a readable error message instead of throwing.
 
 ## Limitations
 
 - Context windows are unverified defaults of **131,072 context / 16,384 output**
-  tokens until live discovery supplies `max_tokens` for a model.
+  tokens until live discovery supplies `max_tokens` for a model. `count_tokens`
+  labels a context window as a default, unverified window when the model is not
+  in the active catalog.
 - The default context ceilings are conservative, so long prompts may be truncated
   earlier than necessary.
 - Endpoint availability follows the LiteLLM routes enabled by KIT; if a route
@@ -85,10 +99,13 @@ Tool failures return a readable error message instead of throwing.
 npm install
 npm run typecheck
 npm test
+npm run build
 ```
 
-For a local smoke test before publishing, build and point `opencode.jsonc` at the
-local output:
+`npm test` already builds `dist/`; run `npm run build` before loading the plugin
+locally. For a local smoke test before publishing, build and point
+`opencode.jsonc` at the local output (`opencode.jsonc` requires that build); the
+packaged plugin entry point is `dist/index.js`:
 
 ```jsonc
 {
