@@ -45,11 +45,14 @@
     "@opencode/ai": "2.6.7",
     "@opencode/plugin": "2.6.7",
     "@opencode/theme": "^2.6.7",
-    "@opentui/core": "^0.9.19",
+    "@opentui/core": "0.9.18",
     "@opentui/solid": "^0.9.19",
     "@types/node": "^26.6.12",
     "esbuild": "^0.28.2",
     "solid-js": "^1.9.21",
     "typescript": "^7.1.2"
+  },
+  "overrides": {
+    "@opentui/core": "0.9.18"
   }
 }

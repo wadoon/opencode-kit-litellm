@@ -10,6 +10,8 @@ export type GatewayState =
   | "gateway-error"
   | "unreachable";
 
+export type CredentialSource = "stored" | "env";
+
 export type GatewayStatus = {
   state: GatewayState;
   /** Round-trip milliseconds; set only for `live`. */
@@ -20,6 +22,8 @@ export type GatewayStatus = {
   checkedAt: number;
   /** Parsed budget; set only for `live` when the body carries one. */
   budget?: GatewayBudget;
+  /** Which credential the check used; absent for `no-key`. */
+  source?: CredentialSource;
 };
 
 export type GatewayBudget = {
@@ -83,6 +87,34 @@ export function parseBudget(body: unknown): GatewayBudget | undefined {
     ...(key ? { key } : {}),
     ...(account ? { account } : {}),
   };
+}
+
+/**
+ * Tags a status result with the credential source the check used. `no-key`
+ * results carry no source: no credential, nothing to attribute.
+ */
+export function attachSource(
+  status: GatewayStatus,
+  source: "stored" | "env",
+): GatewayStatus {
+  if (status.state === "no-key") return status;
+  return { ...status, source: source };
+}
+
+/**
+ * Panel-side status resolution: the server RPC result wins; any rejection
+ * (server part missing, rpc.unavailable, network) falls back to the
+ * env-key check, which itself never rejects.
+ */
+export async function resolvePanelStatus(
+  rpc: () => Promise<GatewayStatus>,
+  fallback: () => Promise<GatewayStatus>,
+): Promise<GatewayStatus> {
+  try {
+    return await rpc();
+  } catch {
+    return await fallback();
+  }
 }
 
 export type GatewayStatusOptions = {

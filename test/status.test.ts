@@ -2,8 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   STATUS_URL,
+  attachSource,
   checkGatewayStatus,
   parseBudget,
+  resolvePanelStatus,
 } from "../dist/status.js";
 
 test("no key yields no-key and issues no request", async () => {
@@ -131,8 +133,7 @@ test("parseBudget tolerates null, missing, and partial fields", () => {
   assert.equal(parseBudget({ apiKey: "strings are not budgets" }), undefined);
 });
 
-test("a live 2xx JSON body carries the parsed budget; non-JSON stays live without budget", async () => {
-  const withBudget = await checkGatewayStatus({
+test("a live 2xx JSON body carries the parsed budget; non-JSON stays live without budget", async () => {  const withBudget = await checkGatewayStatus({
     apiKey: "k",
     fetchImpl: async () => new Response(JSON.stringify(OBSERVED_BODY), { status: 200 }),
   });
@@ -158,4 +159,35 @@ test("custom statusUrl overrides the default endpoint", async () => {
   });
   assert.equal(status.state, "live");
   assert.equal(requested, "https://mirror.example.test/api/v1/status");
+});
+
+test("attachSource marks stored/env and stays absent for no-key", () => {
+  const live = { state: "live" as const, latencyMs: 5, checkedAt: 1 };
+  assert.equal(attachSource(live, "stored").source, "stored");
+  assert.equal(attachSource(live, "env").source, "env");
+  const noKey = { state: "no-key" as const, checkedAt: 1 };
+  assert.equal(attachSource(noKey, "env").source, undefined);
+  assert.equal(attachSource(live, "stored").latencyMs, 5);
+});
+
+test("resolvePanelStatus prefers the RPC result and falls back on rejection", async () => {
+  const rpcOk = { state: "live" as const, checkedAt: 1, source: "stored" as const };
+  assert.deepEqual(
+    await resolvePanelStatus(
+      async () => rpcOk,
+      async () => ({ state: "live", checkedAt: 2, source: "env" }),
+    ),
+    rpcOk,
+  );
+  assert.equal(
+    (
+      await resolvePanelStatus(
+        async () => {
+          throw new Error("rpc.unavailable");
+        },
+        async () => ({ state: "live", checkedAt: 2, source: "env" }),
+      )
+    ).source,
+    "env",
+  );
 });

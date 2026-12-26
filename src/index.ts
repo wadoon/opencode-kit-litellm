@@ -28,6 +28,8 @@ import {
   variantsFor,
   type CatalogModel,
 } from "./catalog.js";
+import { STATUS_RPC } from "./rpc.js";
+import { attachSource, checkGatewayStatus } from "./status.js";
 
 const PACKAGE = "@opencode/ai/providers/openai-compatible";
 const PROVIDER_ID = Provider.ID.make("kit-litellm");
@@ -90,17 +92,31 @@ export default Plugin.define({
     // Discovery and tools use the same credential the model resolver uses for inference: the active
     // connection first (a stored /connect key wins over the env var), env as the fallback.
     // resolveToken trims: a pasted key with surrounding whitespace is what the gateway 401s on.
-    async function currentToken(): Promise<string | undefined> {
+    async function resolveCredential(): Promise<
+      { key: string; source: "stored" | "env" } | undefined
+    > {
       const connection = await ctx.integration.connection
         .active(INTEGRATION_ID)
         .catch(() => undefined);
       const credential: Credential.Value | undefined = connection
         ? await ctx.integration.connection.resolve(connection).catch(() => undefined)
         : undefined;
-      return resolveToken(
+      const key = resolveToken(
         credential as { type: string; key?: string } | undefined,
         process.env[TOKEN_ENV],
       );
+      if (!key) return undefined;
+      return {
+        key,
+        source:
+          credential && typeof credential === "object" && "key" in credential
+            ? "stored"
+            : "env",
+      };
+    }
+
+    async function currentToken(): Promise<string | undefined> {
+      return (await resolveCredential())?.key;
     }
 
     // The watch controller also cancels an in-flight discovery on dispose, so a disposed plugin
@@ -585,6 +601,22 @@ export default Plugin.define({
       ctx.session.hook("title", sanitize, { providerID: PROVIDER_ID }),
       ctx.session.hook("http.request", trimAuth, { providerID: PROVIDER_ID }),
     ]);
+
+    // The TUI status panel asks the server side to run the check: the credential (stored
+    // /connect key first, env fallback) never crosses into the TUI process. Every outcome
+    // resolves to a renderable status; the handler never rejects.
+    registrations.push(
+      await ctx.rpc.register(STATUS_RPC, {
+        check: async () => {
+          const credential = await resolveCredential().catch(() => undefined);
+          if (!credential) return { state: "no-key", checkedAt: Date.now() };
+          return attachSource(
+            await checkGatewayStatus({ apiKey: credential.key }),
+            credential.source,
+          );
+        },
+      }),
+    );
 
     // /connect or a credential switch changes the key and the reachable models, and the catalog
     // moves under a long-running TUI anyway: re-discover on either and reload only if it changed.
