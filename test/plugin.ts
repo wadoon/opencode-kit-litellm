@@ -15,6 +15,7 @@ export type PluginHarness = {
     sessionModel: { providerID: string; id: string } | undefined;
     permissionCalls: unknown[];
     disposed: number;
+    rpc: { definition: AnyRecord; handlers: AnyRecord } | undefined;
   };
   setToken(token: string | undefined): void;
   emit(event: AnyRecord): void;
@@ -52,6 +53,7 @@ export async function setupPlugin(options: {
     sessionModel: options.sessionModel ?? { providerID: "kit-litellm", id: "alias.medium-local" },
     permissionCalls: [],
     disposed: 0,
+    rpc: undefined,
   };
 
   let token = options.token;
@@ -164,6 +166,12 @@ export async function setupPlugin(options: {
     permission: {
       assert: async (input: unknown) => {
         state.permissionCalls.push(input);
+      },
+    },
+    rpc: {
+      register: async (definition: AnyRecord, handlers: AnyRecord) => {
+        state.rpc = { definition, handlers };
+        return { dispose: async () => {} };
       },
     },
     event: {

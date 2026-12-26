@@ -491,3 +491,13 @@ test("dispose during in-flight discovery aborts it without reloading or warning"
     restoreEnv();
   }
 });
+
+test("setup registers the status RPC handler; without a credential it answers no-key", async () => {
+  const h = await setupPlugin();
+  assert.equal(h.state.rpc?.definition.id, "kit-litellm.status");
+  const check = h.state.rpc?.handlers.check as () => Promise<{ state: string }>;
+  const status = await check();
+  assert.equal(status.state, "no-key");
+  assert.equal("source" in status, false);
+  await h.dispose();
+});
