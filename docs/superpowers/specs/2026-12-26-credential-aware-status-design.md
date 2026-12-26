@@ -1,8 +1,8 @@
 # Credential-aware gateway status check with budget display — Design
 
 Date: 2026-12-26
-Status: Implemented (v0.3.0)
-Version target: 0.3.0
+Status: Implemented (v0.2.0)
+Version target: 0.2.0
 
 ## Goal
 
@@ -134,4 +134,4 @@ together.
 - README: remove the `/connect`-only-key limitation note; document the source
   marker, budget lines, and fallback behavior.
 - Spec: this document; the 0.2.0 sidebar spec stays untouched.
-- `package.json` version → `0.3.0`.
+- `package.json` version → `0.2.0` (joined with the sidebar release).
