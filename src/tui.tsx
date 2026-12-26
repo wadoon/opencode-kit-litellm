@@ -21,7 +21,9 @@ type StatusLine = {
   detail?: string;
 };
 
-/** One line of panel copy per gateway state; render only, never throws. */
+/** One line of panel copy per gateway state; render only, never throws. A
+ * healthy gateway renders no status line — the budget and checked-time rows
+ * say everything; the colored lines are reserved for problem states. */
 function statusLine(status: GatewayStatus | undefined, inFlight: boolean, theme: Theme): StatusLine | undefined {
   if (!status) {
     return inFlight
@@ -33,10 +35,7 @@ function statusLine(status: GatewayStatus | undefined, inFlight: boolean, theme:
     : "";
   switch (status.state) {
     case "live":
-      return {
-        label: `live · ${status.latencyMs} ms${marker}`,
-        color: theme.text.feedback.success.base,
-      };
+      return undefined;
     case "bad-key":
       return { label: `invalid key${marker}`, color: theme.text.feedback.warning.base };
     case "gateway-error":
@@ -144,9 +143,7 @@ export default Plugin.define({
       render: () => (
         <Show when={!panel.collapsed}>
           <box flexDirection="column" marginBottom={1}>
-            <text fg={theme.text.base} onMouseDown={() => toggle()}>
-              KIT LiteLLM Gateway
-            </text>
+            <text fg={theme.text.base}>KIT LiteLLM Gateway</text>
             <Show when={statusLine(view.status, view.inFlight, theme)}>
               {(line) => (
                 <>

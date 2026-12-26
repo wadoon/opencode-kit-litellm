@@ -50,16 +50,16 @@ The plugin ships a TUI part (`opencode-kit-litellm/tui`) that adds a
 **KIT LiteLLM Gateway** panel to OpenCode's session sidebar. It checks the
 gateway's status endpoint live and shows:
 
-- `live · <latency> ms · stored key` (green) when the gateway answers — the
-  marker says which credential the check used: the stored `/connect` key
-  (`stored key`, resolved by the server-side plugin, same precedence as the
-  provider) or `KIT_LITELLM_API_KEY` (`env key`). If the server part is
-  unavailable, the panel falls back to the env var and shows `env key`.
 - the current budget, from the status endpoint's body:
   `key 0.26 / 1.00 USD · 0.74 left` for the API key's own budget and
   `account 0.00 / 5.00 USD · resets 2027-01-01` for the umbrella account —
-  each line only when the gateway reports it,
-- `invalid key` when the endpoint rejects the credential,
+  each line only when the gateway reports it. A healthy gateway renders no
+  status line; the colored lines are reserved for problems:
+- `invalid key · stored key` / `· env key` when the endpoint rejects the
+  credential (the marker says which credential was used — the stored
+  `/connect` key resolved by the server-side plugin, same precedence as the
+  provider, or `KIT_LITELLM_API_KEY`; if the server part is unavailable the
+  panel falls back to the env var),
 - `unreachable` / `gateway error` when the request fails,
 - `no key set` with a hint when no key is visible to the panel,
 - the time of the last check.
