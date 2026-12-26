@@ -1,7 +1,158 @@
 /** @jsxImportSource @opentui/solid */
 import { Plugin } from "@opencode/plugin/tui";
+import type { RGBA } from "@opentui/core";
+import { Show } from "solid-js";
+import { TOKEN_ENV } from "./catalog.js";
+import { checkGatewayStatus, type GatewayStatus } from "./status.js";
+
+const POLL_MS = 30_000;
+type Theme = Plugin.Context["theme"];
+
+type StatusLine = {
+  label: string;
+  color: RGBA;
+  detail?: string;
+};
+
+/** One line of panel copy per gateway state; render only, never throws. */
+function statusLine(status: GatewayStatus | undefined, inFlight: boolean, theme: Theme): StatusLine | undefined {
+  if (!status) {
+    return inFlight
+      ? { label: "checking…", color: theme.text.muted }
+      : undefined;
+  }
+  switch (status.state) {
+    case "live":
+      return {
+        label: `live · ${status.latencyMs} ms`,
+        color: theme.text.feedback.success.base,
+      };
+    case "bad-key":
+      return { label: "invalid key", color: theme.text.feedback.warning.base };
+    case "gateway-error":
+      return {
+        label: "gateway error",
+        color: theme.text.feedback.error.base,
+        detail: status.detail,
+      };
+    case "unreachable":
+      return {
+        label: "unreachable",
+        color: theme.text.feedback.error.base,
+        detail: status.detail,
+      };
+    case "no-key":
+      return { label: "no key set", color: theme.text.muted };
+  }
+}
+
+function checkedAt(status: GatewayStatus): string {
+  const date = new Date(status.checkedAt);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
 
 export default Plugin.define({
   id: "opencode-kit-litellm",
-  setup() {},
+  setup(context: Plugin.Context) {
+    const theme = context.theme;
+    const [view, updateView] = context.storage.memory("kit-litellm.status", {
+      initial: {
+        status: undefined as GatewayStatus | undefined,
+        inFlight: false,
+      },
+    });
+    // Collapse is per-terminal view state, like dir-tree's panel: memory, not
+    // the synced store, so collapsing in one terminal leaves the others alone.
+    const [panel, updatePanel] = context.storage.memory("kit-litellm.panel", {
+      initial: { collapsed: false },
+    });
+
+    let refreshing = false;
+    const refresh = async (): Promise<void> => {
+      if (panel.collapsed || refreshing) return;
+      refreshing = true;
+      updateView((draft) => {
+        draft.inFlight = true;
+      });
+      try {
+        const status = await checkGatewayStatus({
+          apiKey: process.env[TOKEN_ENV],
+        });
+        updateView((draft) => {
+          draft.status = status;
+        });
+      } finally {
+        refreshing = false;
+        updateView((draft) => {
+          draft.inFlight = false;
+        });
+      }
+    };
+
+    const toggle = (): void => {
+      const next = !panel.collapsed;
+      updatePanel((draft) => {
+        draft.collapsed = next;
+      });
+      // Re-expanding shows stale state; refresh immediately (polling resumes
+      // with the next tick either way).
+      if (!next) void refresh();
+    };
+
+    context.keymap.layer(() => ({
+      mode: "global",
+      commands: [
+        {
+          id: "kit-status.toggle",
+          title: "Toggle KIT LiteLLM gateway status panel",
+          group: "KIT LiteLLM",
+          palette: true,
+          slash: { name: "kit-status" },
+          run: () => toggle(),
+        },
+      ],
+    }));
+
+    const onConnected = context.data.on("server.connected", () => void refresh());
+    const unregisterSlot = context.ui.slot({
+      append: "sidebar.content",
+      render: () => (
+        <Show when={!panel.collapsed}>
+          <box flexDirection="column" marginBottom={1}>
+            <text fg={theme.text.base} onMouseDown={() => toggle()}>
+              KIT LiteLLM Gateway
+            </text>
+            <Show when={statusLine(view.status, view.inFlight, theme)}>
+              {(line) => (
+                <>
+                  <text fg={line().color}>{line().label}</text>
+                  <Show when={line().detail}>
+                    <text fg={theme.text.muted}>{line().detail}</text>
+                  </Show>
+                </>
+              )}
+            </Show>
+            <Show when={view.status}>
+              <text fg={theme.text.muted}>checked {checkedAt(view.status!)}</text>
+            </Show>
+            <Show when={view.status?.state === "no-key"}>
+              <text fg={theme.text.muted}>set KIT_LITELLM_API_KEY</text>
+            </Show>
+          </box>
+        </Show>
+      ),
+    });
+
+    const poll = setInterval(() => void refresh(), POLL_MS);
+    poll.unref?.();
+
+    void refresh();
+
+    return () => {
+      clearInterval(poll);
+      unregisterSlot();
+      onConnected();
+    };
+  },
 });

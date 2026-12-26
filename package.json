@@ -30,17 +30,21 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json && esbuild src/tui.tsx --bundle --format=esm --outfile=dist/tui.js --external:@opencode/plugin --jsx=automatic --jsx-import-source=@opentui/solid",
+    "build": "tsc -p tsconfig.json && esbuild src/tui.tsx --bundle --platform=node --format=esm --outfile=dist/tui.js --external:@opencode/plugin --external:@opentui/core --external:@opentui/solid --external:solid-js --jsx=automatic --jsx-import-source=@opentui/solid",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.tui.json",
     "test": "npm run build && tsc -p tsconfig.test.json && node --test dist-test/*.test.js",
     "prepublishOnly": "npm run typecheck && npm test"
   },
   "peerDependencies": {
-    "@opencode/plugin": ">=2.6.7"
+    "@opencode/plugin": ">=2.6.7",
+    "@opentui/core": ">=0.9.0",
+    "@opentui/solid": ">=0.9.0",
+    "solid-js": ">=1.9.0"
   },
   "devDependencies": {
     "@opencode/ai": "2.6.7",
     "@opencode/plugin": "2.6.7",
+    "@opencode/theme": "^2.6.7",
     "@opentui/core": "^0.9.19",
     "@opentui/solid": "^0.9.19",
     "@types/node": "^26.6.12",
