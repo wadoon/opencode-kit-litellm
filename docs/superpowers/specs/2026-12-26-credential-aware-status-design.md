@@ -1,7 +1,7 @@
 # Credential-aware gateway status check with budget display — Design
 
 Date: 2026-12-26
-Status: Approved
+Status: Implemented (v0.3.0)
 Version target: 0.3.0
 
 ## Goal

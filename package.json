@@ -1,6 +1,6 @@
 {
   "name": "opencode-kit-litellm",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "OpenCode v2 provider plugin for the KIT SCC LiteLLM gateway",
   "license": "MIT",
   "keywords": [

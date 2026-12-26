@@ -50,21 +50,24 @@ The plugin ships a TUI part (`opencode-kit-litellm/tui`) that adds a
 **KIT LiteLLM Gateway** panel to OpenCode's session sidebar. It checks the
 gateway's status endpoint live and shows:
 
-- `live · <latency> ms` (green) when the gateway answers,
+- `live · <latency> ms · stored key` (green) when the gateway answers — the
+  marker says which credential the check used: the stored `/connect` key
+  (`stored key`, resolved by the server-side plugin, same precedence as the
+  provider) or `KIT_LITELLM_API_KEY` (`env key`). If the server part is
+  unavailable, the panel falls back to the env var and shows `env key`.
+- the current budget, from the status endpoint's body:
+  `key 0.26 / 1.00 USD · 0.74 left` for the API key's own budget and
+  `account 0.00 / 5.00 USD · resets 2027-01-01` for the umbrella account —
+  each line only when the gateway reports it,
 - `invalid key` when the endpoint rejects the credential,
 - `unreachable` / `gateway error` when the request fails,
 - `no key set` with a hint when no key is visible to the panel,
 - the time of the last check.
 
-The panel polls the status endpoint every 30 seconds while it is not
-collapsed — regardless of whether the sidebar is currently shown. Toggle the
-panel with `/kit-status` (also in the command palette; the sidebar itself is
-toggled with `ctrl+x b`).
-
-The panel reads `KIT_LITELLM_API_KEY` from the environment of the process that
-starts OpenCode. A key stored only via `/connect` is invisible to the panel in
-this release — export the variable (`export KIT_LITELLM_API_KEY="..."`) if the
-panel says `no key set`.
+The panel polls every 30 seconds while it is not collapsed — regardless of
+whether the sidebar is currently shown. Toggle the panel with `/kit-status`
+(also in the command palette; the sidebar itself is toggled with `ctrl+x b`).
+A `/connect` credential change refreshes the panel promptly.
 
 ## Use
 
