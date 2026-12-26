@@ -91,3 +91,17 @@ test("fetch rejection and timeout are unreachable, never a throw", async () => {
 test("default statusUrl is the MyLiteLLM status endpoint", () => {
   assert.equal(STATUS_URL, "https://my.litellm.scc.kit.edu/api/v1/status");
 });
+
+test("custom statusUrl overrides the default endpoint", async () => {
+  let requested: string | undefined;
+  const status = await checkGatewayStatus({
+    apiKey: "k",
+    statusUrl: "https://mirror.example.test/api/v1/status",
+    fetchImpl: async (url) => {
+      requested = String(url);
+      return new Response("{}", { status: 200 });
+    },
+  });
+  assert.equal(status.state, "live");
+  assert.equal(requested, "https://mirror.example.test/api/v1/status");
+});

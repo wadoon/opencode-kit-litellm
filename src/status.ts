@@ -46,10 +46,11 @@ export async function checkGatewayStatus(
   if (!apiKey) return { state: "no-key", checkedAt: Date.now() };
 
   const fetchImpl = options.fetchImpl ?? fetch;
+  const statusUrl = options.statusUrl ?? STATUS_URL;
   const signal = withTimeout(undefined, options.timeoutMs ?? 5000, "Gateway status");
   const started = performance.now();
   try {
-    const response = await fetchImpl(STATUS_URL, {
+    const response = await fetchImpl(statusUrl, {
       method: "GET",
       headers: { authorization: `Bearer ${apiKey}` },
       signal,
