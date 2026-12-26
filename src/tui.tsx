@@ -3,7 +3,14 @@ import { Plugin } from "@opencode/plugin/tui";
 import type { RGBA } from "@opentui/core";
 import { Show } from "solid-js";
 import { TOKEN_ENV } from "./catalog.js";
-import { checkGatewayStatus, type GatewayStatus } from "./status.js";
+import { formatAccountBudget, formatKeyBudget } from "./format.js";
+import { STATUS_RPC } from "./rpc.js";
+import {
+  attachSource,
+  checkGatewayStatus,
+  resolvePanelStatus,
+  type GatewayStatus,
+} from "./status.js";
 
 const POLL_MS = 30_000;
 type Theme = Plugin.Context["theme"];
@@ -21,23 +28,26 @@ function statusLine(status: GatewayStatus | undefined, inFlight: boolean, theme:
       ? { label: "checking…", color: theme.text.muted }
       : undefined;
   }
+  const marker = status.source
+    ? ` · ${status.source === "stored" ? "stored key" : "env key"}`
+    : "";
   switch (status.state) {
     case "live":
       return {
-        label: `live · ${status.latencyMs} ms`,
+        label: `live · ${status.latencyMs} ms${marker}`,
         color: theme.text.feedback.success.base,
       };
     case "bad-key":
-      return { label: "invalid key", color: theme.text.feedback.warning.base };
+      return { label: `invalid key${marker}`, color: theme.text.feedback.warning.base };
     case "gateway-error":
       return {
-        label: "gateway error",
+        label: `gateway error${marker}`,
         color: theme.text.feedback.error.base,
         detail: status.detail,
       };
     case "unreachable":
       return {
-        label: "unreachable",
+        label: `unreachable${marker}`,
         color: theme.text.feedback.error.base,
         detail: status.detail,
       };
@@ -76,9 +86,19 @@ export default Plugin.define({
         draft.inFlight = true;
       });
       try {
-        const status = await checkGatewayStatus({
-          apiKey: process.env[TOKEN_ENV],
-        });
+        // The server plugin owns the credential (stored /connect key first, env fallback)
+        // and answers with a fully classified status. If the server part is unavailable,
+        // fall back to the env-key check in this process — the 0.2.0 behavior.
+        const status = await resolvePanelStatus(
+          // The output schema is our own GatewayStatus; JSON-Schema portable
+          // definitions type as unknown on the client, hence the cast.
+          () => context.client.rpc(STATUS_RPC).check({}) as Promise<GatewayStatus>,
+          async () =>
+            attachSource(
+              await checkGatewayStatus({ apiKey: process.env[TOKEN_ENV] }),
+              "env",
+            ),
+        );
         updateView((draft) => {
           draft.status = status;
         });
@@ -115,6 +135,10 @@ export default Plugin.define({
     }));
 
     const onConnected = context.data.on("server.connected", () => void refresh());
+    // A /connect change (or integration edit) swaps the credential the server-side
+    // check uses; refresh promptly so the source marker and budget follow.
+    const onCredential = context.data.on("credential.updated", () => void refresh());
+    const onIntegration = context.data.on("integration.updated", () => void refresh());
     const unregisterSlot = context.ui.slot({
       append: "sidebar.content",
       render: () => (
@@ -136,6 +160,12 @@ export default Plugin.define({
             <Show when={view.status}>
               <text fg={theme.text.muted}>checked {checkedAt(view.status!)}</text>
             </Show>
+            <Show when={view.status?.budget && formatKeyBudget(view.status.budget)}>
+              {(line) => <text fg={theme.text.muted}>{line()}</text>}
+            </Show>
+            <Show when={view.status?.budget && formatAccountBudget(view.status.budget)}>
+              {(line) => <text fg={theme.text.muted}>{line()}</text>}
+            </Show>
             <Show when={view.status?.state === "no-key"}>
               <text fg={theme.text.muted}>set KIT_LITELLM_API_KEY</text>
             </Show>
@@ -153,6 +183,8 @@ export default Plugin.define({
       clearInterval(poll);
       unregisterSlot();
       onConnected();
+      onCredential();
+      onIntegration();
     };
   },
 });
