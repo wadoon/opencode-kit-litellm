@@ -1,7 +1,7 @@
 # TUI gateway status sidebar — Design
 
 Date: 2026-12-26
-Status: Approved
+Status: Implemented (v0.2.0)
 Version target: 0.2.0
 
 ## Goal

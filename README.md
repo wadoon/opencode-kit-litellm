@@ -44,6 +44,27 @@ Keys are issued through KIT's LiteLLM portal at <https://my.litellm.scc.kit.edu>
 
 Keys are trimmed before use, so surrounding whitespace from a paste is harmless.
 
+## TUI sidebar
+
+The plugin ships a TUI part (`opencode-kit-litellm/tui`) that adds a
+**KIT LiteLLM Gateway** panel to OpenCode's session sidebar. It checks the
+gateway's status endpoint live and shows:
+
+- `live · <latency> ms` (green) when the gateway answers,
+- `invalid key` when the endpoint rejects the credential,
+- `unreachable` / `gateway error` when the request fails,
+- `no key set` with a hint when no key is visible to the panel,
+- the time of the last check.
+
+The panel polls every 30 seconds while visible and issues no requests while
+collapsed. Toggle it with `/kit-status` (also in the command palette; the
+sidebar itself is toggled with `ctrl+x b`).
+
+The panel reads `KIT_LITELLM_API_KEY` from the environment of the process that
+starts OpenCode. A key stored only via `/connect` is invisible to the panel in
+this release — export the variable (`export KIT_LITELLM_API_KEY="..."`) if the
+panel says `no key set`.
+
 ## Use
 
 Pick a model from the model picker under the **KIT LiteLLM** provider. A bundled
