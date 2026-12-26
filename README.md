@@ -47,7 +47,7 @@ Keys are trimmed before use, so surrounding whitespace from a paste is harmless.
 ## TUI sidebar
 
 The plugin ships a TUI part (`opencode-kit-litellm/tui`) that adds a
-**KIT LiteLLM Gateway** panel to OpenCode's session sidebar. It checks the
+**KIT LiteLLM Budget** panel to OpenCode's session sidebar. It checks the
 gateway's status endpoint live and shows:
 
 - the current budget, from the status endpoint's body:
@@ -65,9 +65,10 @@ gateway's status endpoint live and shows:
 - the time of the last check.
 
 The panel polls every 30 seconds while it is not collapsed — regardless of
-whether the sidebar is currently shown. Toggle the panel with `/kit-status`
-(also in the command palette; the sidebar itself is toggled with `ctrl+x b`).
-A `/connect` credential change refreshes the panel promptly.
+whether the sidebar is currently shown. Collapse or expand it by clicking the
+`▾`/`▸` chevron next to the title, with `/kit-status`, or via the command
+palette (the sidebar itself is toggled with `ctrl+x b`). A `/connect`
+credential change refreshes the panel promptly.
 
 ## Use
 

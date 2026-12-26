@@ -124,7 +124,7 @@ export default Plugin.define({
       commands: [
         {
           id: "kit-status.toggle",
-          title: "Toggle KIT LiteLLM gateway status panel",
+          title: "Toggle KIT LiteLLM budget panel",
           group: "KIT LiteLLM",
           palette: true,
           slash: { name: "kit-status" },
@@ -141,9 +141,13 @@ export default Plugin.define({
     const unregisterSlot = context.ui.slot({
       append: "sidebar.content",
       render: () => (
-        <Show when={!panel.collapsed}>
-          <box flexDirection="column" marginBottom={1}>
-            <text fg={theme.text.base}>KIT LiteLLM Gateway</text>
+        <box flexDirection="column" marginBottom={1}>
+          {/* The chevron is the click affordance: the toggle must be visible,
+              or a click reads as the panel vanishing (0.2.0 regression report). */}
+          <text fg={theme.text.base} onMouseDown={() => toggle()}>
+            {panel.collapsed ? "▸" : "▾"} KIT LiteLLM Budget
+          </text>
+          <Show when={!panel.collapsed}>
             <Show when={statusLine(view.status, view.inFlight, theme)}>
               {(line) => (
                 <>
@@ -166,8 +170,8 @@ export default Plugin.define({
             <Show when={view.status?.state === "no-key"}>
               <text fg={theme.text.muted}>set KIT_LITELLM_API_KEY</text>
             </Show>
-          </box>
-        </Show>
+          </Show>
+        </box>
       ),
     });
 
