@@ -18,7 +18,72 @@ export type GatewayStatus = {
   detail?: string;
   /** Wall-clock completion time (epoch ms). */
   checkedAt: number;
+  /** Parsed budget; set only for `live` when the body carries one. */
+  budget?: GatewayBudget;
 };
+
+export type GatewayBudget = {
+  /** Currency as reported by the gateway (e.g. "USD"); display-only. */
+  currency?: string;
+  /** The API key's own budget; absent when the key has none. */
+  key?: { spend: number; max: number; remaining: number };
+  /** The umbrella account budget; absent when unreported. */
+  account?: { spend: number; max: number; remaining: number; resetAt?: string };
+};
+
+function budgetEntry(
+  raw: unknown,
+): { spend: number; max: number; remaining: number; resetAt?: string } | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const entry = raw as Record<string, unknown>;
+  const spend = entry["currentSpend"];
+  const max = entry["maxBudget"];
+  if (typeof spend !== "number" || typeof max !== "number") return undefined;
+  const remainingRaw = entry["remainingBudget"];
+  const remaining =
+    typeof remainingRaw === "number" ? remainingRaw : max - spend;
+  if (!Number.isFinite(remaining)) return undefined;
+  const resetAt = entry["resetAt"];
+  return {
+    spend,
+    max,
+    remaining,
+    ...(typeof resetAt === "string" && resetAt.length > 0 ? { resetAt } : {}),
+  };
+}
+
+/**
+ * Extracts the per-key and account budget from a status endpoint body
+ * (schemaVersion >= 1.1). Tolerant: null, missing, or malformed budget
+ * fields simply drop the corresponding entry; a body with nothing parsable
+ * yields undefined.
+ */
+export function parseBudget(body: unknown): GatewayBudget | undefined {
+  if (typeof body !== "object" || body === null) return undefined;
+  const source = body as Record<string, unknown>;
+  const key = budgetEntry(source["apiKey"]);
+  const account = budgetEntry(source["account"]);
+  if (!key && !account) return undefined;
+  const apiKey = source["apiKey"];
+  const currency =
+    typeof apiKey === "object" && apiKey !== null
+      ? (apiKey as Record<string, unknown>)["currency"]
+      : undefined;
+  const accountRaw = source["account"];
+  const fallbackCurrency =
+    typeof accountRaw === "object" && accountRaw !== null
+      ? (accountRaw as Record<string, unknown>)["currency"]
+      : undefined;
+  return {
+    ...(typeof currency === "string" && currency.length > 0
+      ? { currency }
+      : typeof fallbackCurrency === "string" && fallbackCurrency.length > 0
+        ? { currency: fallbackCurrency }
+        : {}),
+    ...(key ? { key } : {}),
+    ...(account ? { account } : {}),
+  };
+}
 
 export type GatewayStatusOptions = {
   /** LiteLLM API key; empty/missing short-circuits to `no-key`. */
@@ -57,7 +122,18 @@ export async function checkGatewayStatus(
     });
     const latencyMs = Math.round(performance.now() - started);
     if (response.ok) {
-      return { state: "live", latencyMs, checkedAt: Date.now() };
+      let budget: GatewayBudget | undefined;
+      try {
+        budget = parseBudget(JSON.parse(await response.text()));
+      } catch {
+        // A live gateway with an unreadable body is still live.
+      }
+      return {
+        state: "live",
+        latencyMs,
+        ...(budget ? { budget } : {}),
+        checkedAt: Date.now(),
+      };
     }
     if (response.status === 401 || response.status === 403) {
       return { state: "bad-key", checkedAt: Date.now() };

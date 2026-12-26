@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   STATUS_URL,
   checkGatewayStatus,
+  parseBudget,
 } from "../dist/status.js";
 
 test("no key yields no-key and issues no request", async () => {
@@ -90,6 +91,59 @@ test("fetch rejection and timeout are unreachable, never a throw", async () => {
 
 test("default statusUrl is the MyLiteLLM status endpoint", () => {
   assert.equal(STATUS_URL, "https://my.litellm.scc.kit.edu/api/v1/status");
+});
+
+const OBSERVED_BODY = {
+  schemaVersion: "1.1",
+  asOf: "2026-12-26T17:39:37.3888527+00:00",
+  cacheTtlSeconds: 30,
+  account: {
+    budgetId: "default", effectiveBudgetId: "default", currency: "USD",
+    currentSpend: 0, maxBudget: 5, remainingBudget: 5,
+    resetAt: "2027-01-01T00:00:00Z",
+  },
+  apiKey: {
+    alias: "agent-key", currency: "USD", billingApplicable: true,
+    currentSpend: 0.263881035, maxBudget: 1, remainingBudget: 0.736118965,
+    budgetId: null, expiresAt: null,
+  },
+};
+
+test("parseBudget reads the observed status body", () => {
+  assert.deepEqual(parseBudget(OBSERVED_BODY), {
+    currency: "USD",
+    key: { spend: 0.263881035, max: 1, remaining: 0.736118965 },
+    account: { spend: 0, max: 5, remaining: 5, resetAt: "2027-01-01T00:00:00Z" },
+  });
+});
+
+test("parseBudget tolerates null, missing, and partial fields", () => {
+  const budget = parseBudget({
+    apiKey: { currentSpend: 0.5, maxBudget: null, remainingBudget: null },
+    account: { currentSpend: 1, maxBudget: 4, remainingBudget: 3 },
+  });
+  assert.equal(budget?.key, undefined);
+  assert.deepEqual(budget?.account, { spend: 1, max: 4, remaining: 3 });
+  assert.deepEqual(parseBudget({ apiKey: { currentSpend: 1.5, maxBudget: 2 } }),
+    { key: { spend: 1.5, max: 2, remaining: 0.5 } });
+  assert.equal(parseBudget("nope"), undefined);
+  assert.equal(parseBudget({}), undefined);
+  assert.equal(parseBudget({ apiKey: "strings are not budgets" }), undefined);
+});
+
+test("a live 2xx JSON body carries the parsed budget; non-JSON stays live without budget", async () => {
+  const withBudget = await checkGatewayStatus({
+    apiKey: "k",
+    fetchImpl: async () => new Response(JSON.stringify(OBSERVED_BODY), { status: 200 }),
+  });
+  assert.equal(withBudget.state, "live");
+  assert.equal(withBudget.budget?.key?.max, 1);
+  const without = await checkGatewayStatus({
+    apiKey: "k",
+    fetchImpl: async () => new Response("<html>ok</html>", { status: 200 }),
+  });
+  assert.equal(without.state, "live");
+  assert.equal(without.budget, undefined);
 });
 
 test("custom statusUrl overrides the default endpoint", async () => {
