@@ -56,9 +56,10 @@ gateway's status endpoint live and shows:
 - `no key set` with a hint when no key is visible to the panel,
 - the time of the last check.
 
-The panel polls every 30 seconds while visible and issues no requests while
-collapsed. Toggle it with `/kit-status` (also in the command palette; the
-sidebar itself is toggled with `ctrl+x b`).
+The panel polls the status endpoint every 30 seconds while it is not
+collapsed — regardless of whether the sidebar is currently shown. Toggle the
+panel with `/kit-status` (also in the command palette; the sidebar itself is
+toggled with `ctrl+x b`).
 
 The panel reads `KIT_LITELLM_API_KEY` from the environment of the process that
 starts OpenCode. A key stored only via `/connect` is invisible to the panel in
@@ -132,9 +133,11 @@ npm run build
 ```
 
 `npm test` already builds `dist/`; run `npm run build` before loading the plugin
-locally. For a local smoke test before publishing, build and point
-`opencode.jsonc` at the local output (`opencode.jsonc` requires that build); the
-packaged plugin entry point is `dist/index.js`:
+locally. The build produces both entries: the packaged plugin entry point is
+`dist/index.js`, and the TUI sidebar ships as `dist/tui.js` (loaded through the
+package's `./tui` export). For a local smoke test before publishing, build and
+point `opencode.jsonc` at the local output (`opencode.jsonc` requires that
+build):
 
 ```jsonc
 {
@@ -144,6 +147,20 @@ packaged plugin entry point is `dist/index.js`:
 
 A plugin path entry must be a directory, not a `.ts` file; relative paths resolve
 against the config file's directory.
+
+To smoke-test the TUI sidebar panel locally, point the config at the package
+root instead (the directory's `package.json` exports both entries):
+
+```jsonc
+{
+  "plugins": ["/absolute/path/to/opencode-ki-toolbox"]
+}
+```
+
+A bare `.` or `./dist` is not enough for the panel: a dot is treated as an npm
+package name, and `./dist` has no `package.json` to resolve the `./tui` export
+from. In the TUI, show the sidebar with `ctrl+x b`; the panel appears in the
+session sidebar and reacts to `/kit-status`.
 
 ### Test locally
 
