@@ -29,7 +29,11 @@ import {
   type CatalogModel,
 } from "./catalog.js";
 import { STATUS_RPC } from "./rpc.js";
-import { attachSource, checkGatewayStatus } from "./status.js";
+import {
+  checkGatewayStatus,
+  createStatusCheck,
+  resolveCredentialToken,
+} from "./status.js";
 
 const PACKAGE = "@opencode/ai/providers/openai-compatible";
 const PROVIDER_ID = Provider.ID.make("kit-litellm");
@@ -91,9 +95,10 @@ export default Plugin.define({
 
     // Discovery and tools use the same credential the model resolver uses for inference: the active
     // connection first (a stored /connect key wins over the env var), env as the fallback.
-    // resolveToken trims: a pasted key with surrounding whitespace is what the gateway 401s on.
-    async function resolveCredential(): Promise<
-      { key: string; source: "stored" | "env" } | undefined
+    // resolveCredentialToken trims: a pasted key with surrounding whitespace is what the gateway
+    // 401s on, and it decides stored-vs-env by the same condition the key choice uses.
+    async function storedCredential(): Promise<
+      { type: string; key?: string } | undefined
     > {
       const connection = await ctx.integration.connection
         .active(INTEGRATION_ID)
@@ -101,22 +106,13 @@ export default Plugin.define({
       const credential: Credential.Value | undefined = connection
         ? await ctx.integration.connection.resolve(connection).catch(() => undefined)
         : undefined;
-      const key = resolveToken(
-        credential as { type: string; key?: string } | undefined,
-        process.env[TOKEN_ENV],
-      );
-      if (!key) return undefined;
-      return {
-        key,
-        source:
-          credential && typeof credential === "object" && "key" in credential
-            ? "stored"
-            : "env",
-      };
+      return credential as { type: string; key?: string } | undefined;
     }
 
     async function currentToken(): Promise<string | undefined> {
-      return (await resolveCredential())?.key;
+      return (
+        await resolveCredentialToken(await storedCredential(), process.env[TOKEN_ENV])
+      )?.key;
     }
 
     // The watch controller also cancels an in-flight discovery on dispose, so a disposed plugin
@@ -607,14 +603,14 @@ export default Plugin.define({
     // resolves to a renderable status; the handler never rejects.
     registrations.push(
       await ctx.rpc.register(STATUS_RPC, {
-        check: async () => {
-          const credential = await resolveCredential().catch(() => undefined);
-          if (!credential) return { state: "no-key", checkedAt: Date.now() };
-          return attachSource(
-            await checkGatewayStatus({ apiKey: credential.key }),
-            credential.source,
-          );
-        },
+        // Raw JSON-Schema methods type their handler output through the effect-Schema
+        // branch (unknown); the runtime contract is our own GatewayStatus, pinned by
+        // test/rpc.test.ts — same boundary ruling as the TUI-side client cast.
+        check: createStatusCheck({
+          resolveCredential: async () =>
+            resolveCredentialToken(await storedCredential(), process.env[TOKEN_ENV]),
+          envKey: process.env[TOKEN_ENV],
+        }) as never,
       }),
     );
 

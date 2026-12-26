@@ -89,6 +89,56 @@ export function parseBudget(body: unknown): GatewayBudget | undefined {
   };
 }
 
+
+export type CredentialRef = { key: string; source: CredentialSource };
+
+/**
+ * Applies the credential precedence in one place: a stored (trimmed) key wins
+ * over the environment variable, mirroring `resolveToken`. `source` records
+ * which side won so the panel can attribute the check.
+ */
+export function resolveCredentialToken(
+  credential: { type?: string; key?: string } | undefined,
+  envKey: string | undefined,
+): CredentialRef | undefined {
+  const storedKey = credential?.key?.trim();
+  if (storedKey) return { key: storedKey, source: "stored" };
+  const trimmedEnv = envKey?.trim();
+  if (trimmedEnv) return { key: trimmedEnv, source: "env" };
+  return undefined;
+}
+
+/**
+ * Builds the RPC `check` handler: resolves the credential (with the env key
+ * as a last-resort fallback if the resolver itself throws — a usable key must
+ * never surface as "no key set"), runs the status check, and attaches the
+ * source. The handler never rejects; `fetchImpl` exists for tests only.
+ */
+export function createStatusCheck(options: {
+  resolveCredential: () => Promise<CredentialRef | undefined>;
+  envKey?: string;
+  fetchImpl?: typeof fetch;
+}): () => Promise<GatewayStatus> {
+  return async () => {
+    let credential: CredentialRef | undefined;
+    try {
+      credential = await options.resolveCredential();
+    } catch {
+      credential = undefined;
+    }
+    const envKey = options.envKey?.trim();
+    if (!credential && envKey) credential = { key: envKey, source: "env" };
+    if (!credential) return { state: "no-key", checkedAt: Date.now() };
+    return attachSource(
+      await checkGatewayStatus({
+        apiKey: credential.key,
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      }),
+      credential.source,
+    );
+  };
+}
+
 /**
  * Tags a status result with the credential source the check used. `no-key`
  * results carry no source: no credential, nothing to attribute.

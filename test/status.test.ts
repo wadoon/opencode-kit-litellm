@@ -4,7 +4,9 @@ import {
   STATUS_URL,
   attachSource,
   checkGatewayStatus,
+  createStatusCheck,
   parseBudget,
+  resolveCredentialToken,
   resolvePanelStatus,
 } from "../dist/status.js";
 
@@ -190,4 +192,65 @@ test("resolvePanelStatus prefers the RPC result and falls back on rejection", as
     ).source,
     "env",
   );
+});
+
+test("resolveCredentialToken prefers the stored key and trims, env otherwise", () => {
+  assert.deepEqual(resolveCredentialToken({ type: "key", key: " stored " }, "envkey"),
+    { key: "stored", source: "stored" });
+  // whitespace-only stored key falls through to env (mirrors resolveToken)
+  assert.deepEqual(resolveCredentialToken({ type: "key", key: "   " }, "envkey"),
+    { key: "envkey", source: "env" });
+  assert.deepEqual(resolveCredentialToken(undefined, "envkey"),
+    { key: "envkey", source: "env" });
+  assert.deepEqual(resolveCredentialToken({ type: "key", key: "stored" }, undefined),
+    { key: "stored", source: "stored" });
+  assert.equal(resolveCredentialToken(undefined, "   "), undefined);
+  assert.equal(resolveCredentialToken(undefined, undefined), undefined);
+});
+
+test("createStatusCheck passes stored/env through and never rejects", async () => {
+  const liveBody = JSON.stringify(OBSERVED_BODY);
+  const ok = () => async (_url: unknown, init?: { headers?: unknown }) => {
+    seenAuth.push(new Headers(init?.headers as never).get("authorization"));
+    return new Response(liveBody, { status: 200 });
+  };
+  const seenAuth: (string | null)[] = [];
+  const fetchImpl = ok();
+
+  const stored = await createStatusCheck({
+    resolveCredential: async () => ({ key: "storedkey", source: "stored" }),
+    fetchImpl,
+  })();
+  assert.equal(stored.state, "live");
+  assert.equal(stored.source, "stored");
+  assert.equal(stored.budget?.key?.max, 1);
+
+  const env = await createStatusCheck({
+    resolveCredential: async () => ({ key: "envkey", source: "env" }),
+    fetchImpl,
+  })();
+  assert.equal(env.source, "env");
+
+  // resolver throw with a usable env key falls back to the env credential
+  const fallback = await createStatusCheck({
+    resolveCredential: async () => {
+      throw new Error("boom");
+    },
+    envKey: "envkey",
+    fetchImpl,
+  })();
+  assert.equal(fallback.source, "env");
+  assert.equal(fallback.state, "live");
+  assert.ok(seenAuth.includes("Bearer envkey"));
+
+  // resolver throw without any env key -> no-key, no request
+  const before = seenAuth.length;
+  const noKey = await createStatusCheck({
+    resolveCredential: async () => {
+      throw new Error("boom");
+    },
+    fetchImpl,
+  })();
+  assert.equal(noKey.state, "no-key");
+  assert.equal(seenAuth.length, before);
 });
