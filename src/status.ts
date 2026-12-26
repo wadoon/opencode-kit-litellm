@@ -32,7 +32,7 @@ export type GatewayBudget = {
   /** The API key's own budget; absent when the key has none. */
   key?: { spend: number; max: number; remaining: number };
   /** The umbrella account budget; absent when unreported. */
-  account?: { spend: number; max: number; remaining: number; resetAt?: string };
+  account?: { spend: number; max: number; remaining: number };
 };
 
 function budgetEntry(
@@ -47,13 +47,7 @@ function budgetEntry(
   const remaining =
     typeof remainingRaw === "number" ? remainingRaw : max - spend;
   if (!Number.isFinite(remaining)) return undefined;
-  const resetAt = entry["resetAt"];
-  return {
-    spend,
-    max,
-    remaining,
-    ...(typeof resetAt === "string" && resetAt.length > 0 ? { resetAt } : {}),
-  };
+  return { spend, max, remaining };
 }
 
 /**

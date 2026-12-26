@@ -52,7 +52,7 @@ gateway's status endpoint live and shows:
 
 - the current budget, from the status endpoint's body:
   `key 0.26 / 1.00 USD · 0.74 left` for the API key's own budget and
-  `account 0.00 / 5.00 USD · resets 2027-01-01` for the umbrella account —
+  `account 0.00 / 5.00 USD` for the umbrella account —
   each line only when the gateway reports it. A healthy gateway renders no
   status line; the colored lines are reserved for problems:
 - `invalid key · stored key` / `· env key` when the endpoint rejects the

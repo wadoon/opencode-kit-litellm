@@ -40,7 +40,6 @@ export const STATUS_RPC = Rpc.define({
                   spend: { type: "number" },
                   max: { type: "number" },
                   remaining: { type: "number" },
-                  resetAt: { type: "string" },
                 },
               },
             },

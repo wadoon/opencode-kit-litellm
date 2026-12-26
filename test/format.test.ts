@@ -14,13 +14,13 @@ test("key budget line rounds and includes remaining", () => {
   assert.equal(formatKeyBudget({ currency: "USD" }), undefined);
 });
 
-test("account budget line includes reset date when present", () => {
+test("account budget line", () => {
   assert.equal(
     formatAccountBudget({
       currency: "USD",
-      account: { spend: 0, max: 5, remaining: 5, resetAt: "2027-01-01T00:00:00Z" },
+      account: { spend: 0, max: 5, remaining: 5 },
     }),
-    "account 0.00 / 5.00 USD · resets 2027-01-01",
+    "account 0.00 / 5.00 USD",
   );
   assert.equal(
     formatAccountBudget({ account: { spend: 1.234, max: 4, remaining: 2.766 } }),

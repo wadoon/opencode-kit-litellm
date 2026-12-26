@@ -117,7 +117,7 @@ test("parseBudget reads the observed status body", () => {
   assert.deepEqual(parseBudget(OBSERVED_BODY), {
     currency: "USD",
     key: { spend: 0.263881035, max: 1, remaining: 0.736118965 },
-    account: { spend: 0, max: 5, remaining: 5, resetAt: "2027-01-01T00:00:00Z" },
+    account: { spend: 0, max: 5, remaining: 5 },
   });
 });
 
