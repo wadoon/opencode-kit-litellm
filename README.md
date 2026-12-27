@@ -127,6 +127,22 @@ Tool failures return a readable error message instead of throwing.
   (for example `/v1/rerank`, `/v1/audio/*`, or `/v1/images/*`) is disabled, the
   corresponding tool returns a readable error.
 
+## Publishing
+
+Pushing a `v*` tag (for example `v0.2.0`) triggers
+`.github/workflows/publish.yml`, which checks that the tag matches
+`package.json`'s version and stages the package with
+`npm stage publish --provenance --access public` using npm Trusted Publishing.
+
+Staged publishing does not make the version public immediately. A maintainer
+approves the staged version with 2FA on npmjs.com's **Staged Packages** tab (or
+with `npm stage approve <stage-id>`); only then does it appear on npm. After
+approval, create the GitHub Release for the tag, for example:
+
+```sh
+gh release create v0.2.0 --generate-notes --verify-tag
+```
+
 ## Development
 
 ```sh

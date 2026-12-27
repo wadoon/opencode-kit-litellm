@@ -1,20 +1,26 @@
 # npm publish workflow — Design
 
 Date: 2026-12-27
-Status: Approved
+Status: Implemented
 
 ## Goal
 
-Add `.github/workflows/publish.yml` that publishes the package to npm and
-creates a matching GitHub Release when a version tag `v*` is pushed.
+Add `.github/workflows/publish.yml` that stages the package for publication on
+npm via staged publishing when a version tag `v*` is pushed. A maintainer
+approves the staged version with 2FA, which publishes it to the registry and
+validates the Trusted Publisher configuration.
 
 ## Decisions made with the user
 
 - Trigger: pushing a tag matching `v*` (no `workflow_dispatch`).
 - npm authentication: Trusted Publishing (GitHub OIDC), not an `NPM_TOKEN`
   secret.
-- Scope: validate the tag against `package.json`, publish to npm, and create a
-  GitHub Release for the tag.
+- Scope: validate the tag against `package.json` and stage the package with
+  `npm stage publish`. Staged publishing is used because the npm Trusted
+  Publisher is configured with the `npm stage publish` permission only.
+- GitHub Release: created manually after approving the staged npm version, not
+  automatically by the workflow (the version is not public when staging
+  finishes).
 
 ## Workflow
 
@@ -29,25 +35,29 @@ creates a matching GitHub Release when a version tag `v*` is pushed.
      `registry-url: https://registry.npmjs.org`.
   3. Validate that the tag without its leading `v` equals `package.json`'s
      `version`; fail the job on mismatch.
-  4. `npm install -g npm@latest` (npm >= 11.5.1 is required for Trusted
-     Publishing).
+  4. `npm install -g npm@latest` (staged publishing requires npm >= 11.15.0
+     and Node >= 22.14.0; upgrading npm replaces the Node-bundled version).
   5. `npm ci`.
-  6. `npm publish --provenance --access public`. `prepublishOnly` in
+  6. `npm stage publish --provenance --access public`. `prepublishOnly` in
      `package.json` runs `npm run typecheck && npm test`, so checks are not
      duplicated in the workflow.
-- Job `release` (`needs: publish`, `permissions: { contents: write }`):
-  - Uses the runner's `gh` CLI with `GH_TOKEN: ${{ github.token }}` to run
-    `gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag`.
+
+## Follow-up after the workflow succeeds
+
+1. Review and approve the staged version with 2FA via npmjs.com's **Staged
+   Packages** tab or `npm stage approve <stage-id>`.
+2. Create the GitHub Release manually for the tag, e.g.
+   `gh release create v0.2.0 --generate-notes --verify-tag`.
 
 ## External prerequisites (documented, not automated)
 
 Configure a Trusted Publisher on npmjs.com for package `opencode-kit-litellm`:
 GitHub Actions, owner `wadoon`, repository `opencode-kit-litellm`, workflow
-filename `publish.yml`. The package must already exist on npm to configure a
-trusted publisher; if it does not, publish it once manually.
+filename `publish.yml`, allowed actions including `npm stage publish`. The
+first staging validates the configuration before the validation deadline.
 
 ## Non-goals
 
-- No changes to `ci.yml`, `package.json` scripts, or the release-version
-  process beyond the tag/version check.
-- No npm token secrets, no extra third-party release actions.
+- No changes to `ci.yml` or `package.json` scripts.
+- No `npm publish` (direct publishing) permission, no npm token secrets, no
+  automatic GitHub Release job.

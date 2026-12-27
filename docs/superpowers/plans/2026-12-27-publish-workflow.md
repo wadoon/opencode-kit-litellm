@@ -1,5 +1,12 @@
 # npm Publish Workflow Implementation Plan
 
+> **Amendment (2026-12-27):** The npm Trusted Publisher is configured for
+> `npm stage publish` only, so the workflow now runs
+> `npm stage publish --provenance --access public` instead of `npm publish`,
+> and the automatic GitHub Release job was removed. The release is created
+> manually after approving the staged version. The spec is authoritative; the
+> original plan text below is kept for history.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Add `.github/workflows/publish.yml` to publish the package to npm and create a GitHub Release on `v*` tag pushes.
